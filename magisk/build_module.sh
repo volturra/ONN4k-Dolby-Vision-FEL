@@ -8,6 +8,17 @@ trap 'rm -rf "$STAGE"' EXIT
 
 cp -a "$M/." "$STAGE/"
 cp "$R/dist/dvfel.ko" "$STAGE/dvfel.ko"
+KO_DIR=${DVFEL_KO_DIR:-$R/dist/ko}
+if [ -d "$KO_DIR" ]; then
+  for kfile in "$KO_DIR"/*/dvfel.ko; do
+    [ -f "$kfile" ] && [ ! -L "$kfile" ] || continue
+    rel=$(basename "$(dirname "$kfile")")
+    case "$rel" in ""|.|..|*/*) continue ;; esac
+    mkdir -p "$STAGE/ko/$rel"
+    cp "$kfile" "$STAGE/ko/$rel/dvfel.ko"
+    chmod 0644 "$STAGE/ko/$rel/dvfel.ko"
+  done
+fi
 bash "$R/src/patcher/build.sh" "$STAGE/bin/video_patcher"
 sed 's#^  SAVED=/data/local/tmp/lldv.saved#  SAVED=/data/adb/onn_dvfel/lldv.saved#' \
   "$R/tests/lldv_setup_device.sh" > "$STAGE/lldv_setup.sh"
@@ -20,7 +31,8 @@ for f in post-fs-data.sh service.sh dvfelctl lldv_setup.sh customize.sh uninstal
   sh -n "$STAGE/$f"
 done
 
-OUT=$R/dist/onn-dvfel-magisk-$(grep ^version= "$STAGE/module.prop" | cut -d= -f2).zip
+OUT=${DVFEL_OUT:-$R/dist/onn-dvfel-magisk-$(grep ^version= "$STAGE/module.prop" | cut -d= -f2).zip}
+mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT"
 python3 -I - "$STAGE" "$OUT" <<'PY'
 import os, sys, zipfile

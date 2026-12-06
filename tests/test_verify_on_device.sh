@@ -39,6 +39,13 @@ if [[ "$cmd" == *"/proc/modules"* && "$cmd" == *"mgr="* ]]; then
   echo "dovi_s7d_5_15_stb26 589824 0 - Live 0x0"
   exit 0
 fi
+if [[ "$cmd" == *"hdmitx21_"* && "$cmd" == *"/proc/kallsyms"* ]]; then
+  if [ "${MOCK_CASE:-ok}" = "missing_lto" ]; then
+    exit 1
+  fi
+  echo "hdmitx_set_drm_pkt.17779c1af08c73f32d908178815cddfb hdmitx_set_vsif_pkt.17779c1af08c73f32d908178815cddfb"
+  exit 0
+fi
 if [[ "$cmd" == *"/proc/kallsyms"* ]]; then
   if [ "${MOCK_CASE:-ok}" = "missing_sym" ]; then
     echo "commit_reg"
@@ -164,7 +171,7 @@ else
 fi
 
 # Test failure cases
-for mc in bad_dev missing_sym missing_vlib; do
+for mc in bad_dev missing_sym missing_lto missing_vlib; do
   if ADB="$TMP/mock_adb" MOCK_CASE="$mc" "$SCRIPT" preflight >/dev/null 2>&1; then
     err "preflight should fail on MOCK_CASE=$mc"
   else

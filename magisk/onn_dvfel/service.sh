@@ -48,9 +48,29 @@ LOAD_KO=${PANIC_RECOVERY_KO:-$KO_PATH}
 DEBUG_ROOT=$(cfg_val /sys/kernel/debug "${DEBUG_ROOT:-}")
 mountpoint -q "$DEBUG_ROOT" || mount -t debugfs none "$DEBUG_ROOT" 2>/dev/null || true
 
+_insmod_dvfel() {
+  local ko="$1"
+  if [ -n "$HDMITX_DRM_SYM" ] && [ -n "$HDMITX_VSIF_SYM" ] &&
+     ko_supports_param "$ko" "drm_pkt_sym" && ko_supports_param "$ko" "vsif_pkt_sym"; then
+    log "loading $ko with dynamic LTO syms: $HDMITX_DRM_SYM, $HDMITX_VSIF_SYM"
+    insmod "$ko" open_driver_fixed=1 fel_composer_mode=1 \
+      drm_pkt_sym="$HDMITX_DRM_SYM" vsif_pkt_sym="$HDMITX_VSIF_SYM"
+  else
+    insmod "$ko" open_driver_fixed=1 fel_composer_mode=1
+  fi
+}
+
+HDMITX_DRM_SYM=""
+HDMITX_VSIF_SYM=""
+if discover_hdmitx21_lto_syms; then
+  log "discovered hdmitx21 LTO pair: $HDMITX_DRM_SYM, $HDMITX_VSIF_SYM"
+else
+  log "warn: hdmitx21 LTO pair discovery failed; using module defaults"
+fi
+
 if ! grep -q '^dvfel ' "$MODULES_FILE" 2>/dev/null; then
   panic_guard_arm "$LOAD_KO"
-  if insmod "$LOAD_KO" open_driver_fixed=1 fel_composer_mode=1; then
+  if _insmod_dvfel "$LOAD_KO"; then
     if [ "$LOAD_KO" = "$KO_PATH" ]; then
       log "dvfel loaded ($FW)"
       save_good_ko "$KO_PATH" "$REL" || true
@@ -63,7 +83,7 @@ if ! grep -q '^dvfel ' "$MODULES_FILE" 2>/dev/null; then
     GOOD_KO=$(find_good_ko "$MODDIR" "$REL" || true)
     if [ -n "$GOOD_KO" ] && [ "$GOOD_KO" != "$LOAD_KO" ]; then
       panic_guard_arm "$GOOD_KO"
-      if insmod "$GOOD_KO" open_driver_fixed=1 fel_composer_mode=1; then
+      if _insmod_dvfel "$GOOD_KO"; then
         LOAD_KO="$GOOD_KO"
         log "dvfel loaded fallback $GOOD_KO ($(cat "$DVFEL_VERSION_FILE" 2>/dev/null || true))"
       else

@@ -130,6 +130,7 @@ VENDOR_LIB_DIR=$(cfg_val "$DEFAULT_VENDOR_LIB_DIR" "${VENDOR_LIB_DIR:-}")
 C2_VDEC_LIB="$VENDOR_LIB_DIR/$DEFAULT_C2_VDEC_SO"
 C2_STORE_LIB="$VENDOR_LIB_DIR/$DEFAULT_C2_STORE_SO"
 MOUNTINFO_FILE=$(cfg_val "$DEFAULT_MOUNTINFO_FILE" "${MOUNTINFO_FILE:-}")
+KALLSYMS_FILE=$(cfg_val "$DEFAULT_KALLSYMS_FILE" "${KALLSYMS_FILE:-}")
 AISR_PROP=$(cfg_val "$DEFAULT_AISR_PROP" "${AISR_PROP:-}")
 
 PANIC_PENDING="$DATA/insmod.pending"
@@ -484,6 +485,70 @@ is_bind_mounted() {
 	local target="$1"
 	[ -n "$target" ] && [ -r "$MOUNTINFO_FILE" ] || return 1
 	awk -v t="$target" '$5 == t { found=1; exit 0 } END { exit !found }' "$MOUNTINFO_FILE" 2>/dev/null
+}
+
+# Dynamically discover the hdmitx21 LTO-suffixed hdmitx_set_drm_pkt / hdmitx_set_vsif_pkt pair
+# (disambiguating hdmitx21 vs hdmitx20 when both LTO hashes exist in /proc/kallsyms).
+discover_hdmitx21_lto_syms() {
+	local kfile="${1:-$KALLSYMS_FILE}" res="" drm="" vsif=""
+	HDMITX_DRM_SYM=""
+	HDMITX_VSIF_SYM=""
+	[ -r "$kfile" ] || return 1
+	res=$(awk '
+		($2 == "t" || $2 == "T") {
+			s = $3
+			if (s ~ /\.cfi_jt$/ || s ~ /\.(db|DRM_DB)$/) next
+			if (s ~ /^hdmitx21_.*\.[0-9a-f]{32}$/) {
+				n = split(s, p, ".")
+				has21[p[n]] = 1
+			} else if (s ~ /^hdmitx_set_drm_pkt\.[0-9a-f]{32}$/) {
+				n = split(s, p, ".")
+				drm[p[n]] = s
+			} else if (s ~ /^hdmitx_set_vsif_pkt\.[0-9a-f]{32}$/) {
+				n = split(s, p, ".")
+				vsif[p[n]] = s
+			} else if (s == "hdmitx_set_drm_pkt") {
+				bare_drm = s
+			} else if (s == "hdmitx_set_vsif_pkt") {
+				bare_vsif = s
+			}
+		}
+		END {
+			cnt = 0
+			out = ""
+			for (sfx in has21) {
+				if ((sfx in drm) && (sfx in vsif)) {
+					out = drm[sfx] " " vsif[sfx]
+					cnt++
+				}
+			}
+			if (cnt == 1) {
+				print out
+				exit 0
+			}
+			if (cnt == 0 && bare_drm != "" && bare_vsif != "") {
+				print bare_drm " " bare_vsif
+				exit 0
+			}
+			exit 1
+		}
+	' "$kfile" 2>/dev/null) || return 1
+	drm=${res%% *}
+	vsif=${res#* }
+	case "$drm" in "" | "$res" | *[!A-Za-z0-9_.]*) return 1 ;; esac
+	case "$vsif" in "" | *[!A-Za-z0-9_.]*) return 1 ;; esac
+	HDMITX_DRM_SYM=$drm
+	HDMITX_VSIF_SYM=$vsif
+	return 0
+}
+
+ko_supports_param() {
+	local ko="$1" pname="$2"
+	[ -r "$ko" ] && [ -n "$pname" ] || return 1
+	strings "$ko" 2>/dev/null | awk -v p="parm=$pname:" -v s="__param_$pname" '
+		index($0, p) == 1 || $0 == s { ok=1; exit 0 }
+		END { exit !ok }
+	'
 }
 
 # Parse saved LLDV parameters safely without sourcing shell code.

@@ -207,6 +207,28 @@ run_preflight() {
     fail "failed to query /proc/kallsyms: $ADB_OUT"
   fi
 
+  if adb_root_shell "awk '
+    (\$2 == \"t\" || \$2 == \"T\") {
+      s = \$3
+      if (s ~ /\\.cfi_jt\$/ || s ~ /\\.(db|DRM_DB)\$/) next
+      if (s ~ /^hdmitx21_.*\\.[0-9a-f]{32}\$/) { n = split(s, p, \".\"); has21[p[n]] = 1 }
+      else if (s ~ /^hdmitx_set_drm_pkt\\.[0-9a-f]{32}\$/) { n = split(s, p, \".\"); drm[p[n]] = s }
+      else if (s ~ /^hdmitx_set_vsif_pkt\\.[0-9a-f]{32}\$/) { n = split(s, p, \".\"); vsif[p[n]] = s }
+      else if (s == \"hdmitx_set_drm_pkt\") { bare_drm = s }
+      else if (s == \"hdmitx_set_vsif_pkt\") { bare_vsif = s }
+    }
+    END {
+      cnt = 0; out = \"\"
+      for (sfx in has21) if ((sfx in drm) && (sfx in vsif)) { out = drm[sfx] \" \" vsif[sfx]; cnt++ }
+      if (cnt == 1) { print out; exit 0 }
+      if (cnt == 0 && bare_drm != \"\" && bare_vsif != \"\") { print bare_drm \" \" bare_vsif; exit 0 }
+      exit 1
+    }' /proc/kallsyms"; then
+    pass "hdmitx21 LTO pair uniquely discovered: $(printf '%s\n' "$ADB_OUT" | tail -n 1)"
+  else
+    fail "hdmitx21 LTO drm/vsif symbol pair missing or ambiguous in /proc/kallsyms"
+  fi
+
   if adb_root_shell "for p in $DEFAULT_AML_PARAMS/dolby_vision_enable $DEFAULT_AML_PARAMS/dolby_vision_policy $DEFAULT_AML_PARAMS/dolby_vision_mode $DEFAULT_AML_PARAMS/dolby_vision_ll_policy $DEFAULT_AML_PARAMS/dv_ll_output_mode $DEFAULT_AML_PARAMS/force_vsvdb $DEFAULT_AML_PARAMS/vsvdb_data $DEFAULT_AML_PARAMS/dolby_vision_status $DEFAULT_DV_MODE $DEFAULT_HDMITX/dc_cap $DEFAULT_HDMITX/hdr_cap $DEFAULT_HDMITX/dv_cap $DEFAULT_HDMITX/disp_cap $DEFAULT_HDMITX/hdmitx_basic_config $DEFAULT_HDMITX/edid $DEFAULT_HDMITX/rawedid $DEFAULT_DISPLAY_MODE $DEFAULT_DROIDLOGIC_JAR; do [ -e \"\$p\" ] || echo \"\$p\"; done"; then
     missing_nodes=$(printf '%s\n' "$ADB_OUT" | sed '/^[[:space:]]*$/d' | tr '\n' ' ')
     if [ -z "$missing_nodes" ]; then

@@ -10,25 +10,23 @@
 #   and the 4:2:2 12-bit link stay set up, so a play needs no extra mode change.
 # WHEN=content is the default since 2026.12.04 (service.sh switches old saved settings once).
 # (WHEN=playback, LLDV switched on per FEL session, was removed in 2026.11.26.11; it reads as always.)
-MODDIR=/data/adb/modules/onn_dvfel
-DATA=/data/adb/onn_dvfel
-CONF=$DATA/settings.conf
-APP=org.dvfel.settings
-APPDIR=/data/data/$APP/files
-P=/sys/module/aml_media/parameters
-H=/sys/class/amhdmitx/amhdmitx0
-M=/sys/module/dvfel/parameters
-LS=$MODDIR/lldv_setup.sh
+if [ "${ONN_DVFEL_TEST_MODE:-0}" = "1" ] && [ "$(id -u 2>/dev/null || echo 0)" -gt 0 ] && [ -n "${MODDIR:-}" ]; then
+  MODDIR=$(CDPATH= cd -- "$MODDIR" && pwd)
+else
+  MODDIR=$(CDPATH= cd -- "${0%/*}" && pwd)
+fi
+. "$MODDIR/common/compat.sh"
 
-MODE=auto; NITS=499; META=A; BADGE=1; WHEN=content
+CONF="$DATA/settings.conf"
+LS=${LLDV_SETUP_SCRIPT:-$MODDIR/lldv_setup.sh}
+
 load() {
-  [ -f $CONF ] && . $CONF
-  case "$WHEN" in always|playback) WHEN=always; LPOL=0;; *) WHEN=content; LPOL=1;; esac
+  read_settings_conf "$CONF"
 }
-log() { echo "$(date '+%m-%d %H:%M:%S') $*"; }
+log() { printf '%s %s\n' "$(date '+%m-%d %H:%M:%S')" "$*"; }
 
-asleep() { [ "$(cat /sys/class/display/mode)" = dummy_l ]; }
-loaded() { [ -e $M/lldv_hdr10 ]; }
+asleep() { [ "$(cat "$DISPLAY_MODE_FILE" 2>/dev/null)" = "dummy_l" ]; }
+loaded() { [ -e "$M/lldv_hdr10" ]; }
 # The real EDID: a Dolby Vision VSVDB is extended tag 1 with the Dolby OUI 00-D0-46.
 # Walks the CTA-861 data blocks of every extension block, so a VSVDB of any length counts:
 # V0 (25 bytes, header f9, 2016-2017 TVs) was missed by the old 'e?0146d000' match, and auto then
@@ -55,11 +53,11 @@ edid_has_dv() {
       exit 1
     }'
 }
-display_dv() { edid_has_dv < $H/rawedid; }
-display_lldv_ok() { grep -qx 422,12bit $H/dc_cap && grep -q 'SMPTE ST 2084: 1' $H/hdr_cap; }
-lldv_active() { [ "$(cat $M/lldv_force_422 2>/dev/null)" = Y ] && [ "$(cat $P/force_vsvdb)" != 0 ]; }
-in_session() { [ "$(grep -c '^fixes session 1' /sys/kernel/debug/dvfel/stats 2>/dev/null)" = 1 ]; }
-link() { tr -d '\r' < $H/hdmitx_basic_config | grep -i '^attr out:' | cut -d: -f2; }
+display_dv() { edid_has_dv < "$H/rawedid"; }
+display_lldv_ok() { grep -qx '422,12bit' "$H/dc_cap" && grep -q 'SMPTE ST 2084: 1' "$H/hdr_cap"; }
+lldv_active() { [ "$(cat "$M/lldv_force_422" 2>/dev/null)" = "Y" ] && [ "$(cat "$P/force_vsvdb" 2>/dev/null)" != "0" ]; }
+in_session() { [ "$(grep -c '^fixes session 1' "$DEBUG_DIR/stats" 2>/dev/null || echo 0)" = "1" ]; }
+link() { tr -d '\r' < "$H/hdmitx_basic_config" 2>/dev/null | grep -i '^attr out:' | cut -d: -f2; }
 
 target() {
   case "$MODE" in
@@ -74,9 +72,9 @@ target() {
 
 set_meta() {
   case "$META" in
-    B) echo 1 > $M/lldv_meta; echo 0 > $M/lldv_limit_nits;;
-    C) echo 1 > $M/lldv_meta; echo "$NITS" > $M/lldv_limit_nits;;
-    *) echo 0 > $M/lldv_meta; echo 0 > $M/lldv_limit_nits;;
+    B) echo 1 > "$M/lldv_meta"; echo 0 > "$M/lldv_limit_nits";;
+    C) echo 1 > "$M/lldv_meta"; echo "$NITS" > "$M/lldv_limit_nits";;
+    *) echo 0 > "$M/lldv_meta"; echo 0 > "$M/lldv_limit_nits";;
   esac
 }
 
@@ -86,30 +84,30 @@ set_nits() {
     320) STEP=8;; 372) STEP=9;; 499) STEP=11;; 578) STEP=12;; 775) STEP=14;; 1037) STEP=16;;
     *) return 1;;
   esac
-  echo 235,1,70,208,0,69,11,$((STEP << 3)),134,96,118,143 > $P/vsvdb_data
-  X=$(tr -d ' \r\n' < $H/rawedid)
-  echo "load $X" > $H/edid
-  sleep 1
-  echo Y > $P/dolby_vision_enable; echo $LPOL > $P/dolby_vision_policy
-  echo "$NITS" > $M/lldv_peak_nits
+  echo "235,1,70,208,0,69,11,$((STEP << 3)),134,96,118,143" > "$P/vsvdb_data"
+  X=$(tr -d ' \r\n' < "$H/rawedid")
+  echo "load $X" > "$H/edid"
+  sleep "${ONN_LLDV_EDID_SLEEP:-1}"
+  echo Y > "$P/dolby_vision_enable"; echo "$LPOL" > "$P/dolby_vision_policy"
+  echo "$NITS" > "$M/lldv_peak_nits"
 }
 
 # Playback output for the desired mode.
 session_on() {
   load
-  D=$(cat $DATA/desired 2>/dev/null)
+  D=$(cat "$DATA/desired" 2>/dev/null || true)
   case "$D" in
     lldv)
       if lldv_active; then
-        [ "$(cat $M/lldv_peak_nits)" = "$NITS" ] || set_nits
-      elif ! EARLY=1 sh $LS "$NITS"; then
+        [ "$(cat "$M/lldv_peak_nits" 2>/dev/null)" = "$NITS" ] || set_nits
+      elif ! EARLY=1 sh "$LS" "$NITS"; then
         log "session: LLDV setup failed, playing the HDR10 base layer"; D=off
-        sh $LS engine_off 1
+        sh "$LS" engine_off 1
       fi
-      [ "$D" = lldv ] && { set_meta; echo $LPOL > $P/dolby_vision_policy; };;
-    off) sh $LS engine_off 1;;
+      [ "$D" = lldv ] && { set_meta; echo "$LPOL" > "$P/dolby_vision_policy"; };;
+    off) sh "$LS" engine_off 1;;
   esac
-  echo "$D" > $DATA/active
+  atomic_write_text "$DATA/active" "$D"
   log "session on: $D nits=$NITS meta=$META link=$(link)"
 }
 
@@ -117,14 +115,14 @@ session_on() {
 # "restoring" first, so the monitor stops putting the engine back on for LLDV
 # while the restore's mode changes run.
 session_off() {
-  echo restoring > $DATA/active
-  lldv_active && sh $LS restore >/dev/null
+  atomic_write_text "$DATA/active" "restoring"
+  lldv_active && sh "$LS" restore >/dev/null
   # On a Dolby Vision display the stock display policy owns the engine: never switch it off there.
   # (enable_boot is N when the box booted with the TV off or its HDMI asleep; engine_off then
   # killed display-led Dolby Vision after every wake.)
-  if display_dv || [ "$(cat $DATA/enable_boot 2>/dev/null)" = Y ]; then echo Y > $P/dolby_vision_enable
-  else sh $LS engine_off 1; fi
-  echo idle > $DATA/active
+  if display_dv || [ "$(cat "$DATA/enable_boot" 2>/dev/null)" = "Y" ]; then echo Y > "$P/dolby_vision_enable"
+  else sh "$LS" engine_off 1; fi
+  atomic_write_text "$DATA/active" "idle"
   log "session off: link=$(link)"
 }
 
@@ -133,7 +131,7 @@ apply() {
   loaded || { log "apply: dvfel is not loaded"; return 1; }
   if asleep; then log "apply: display asleep, will apply on wake"; return 0; fi
   T=$(target)
-  echo "$T" > $DATA/desired
+  atomic_write_text "$DATA/desired" "$T"
   if in_session || [ "$T" = lldv ]; then session_on; else session_off; fi
   log "apply: mode=$MODE desired=$T nits=$NITS meta=$META when=$WHEN"
 }
@@ -141,18 +139,21 @@ apply() {
 status() {
   load
   echo "loaded=$(loaded && echo 1 || echo 0)"
-  echo "version=$(cat /sys/module/dvfel/version 2>/dev/null)"
+  echo "version=$(cat "$DVFEL_VERSION_FILE" 2>/dev/null)"
   echo "firmware=$(getprop ro.build.version.incremental)"
+  echo "manager=$(detect_manager)"
+  echo "panic_count=$(read_panic_count)"
+  echo "locked_out=$(is_locked_out && echo 1 || echo 0)"
   echo "MODE=$MODE"; echo "NITS=$NITS"; echo "META=$META"; echo "BADGE=$BADGE"; echo "WHEN=$WHEN"
-  echo "desired=$(cat $DATA/desired 2>/dev/null)"
-  echo "active=$(cat $DATA/active 2>/dev/null)"
+  echo "desired=$(cat "$DATA/desired" 2>/dev/null)"
+  echo "active=$(cat "$DATA/active" 2>/dev/null)"
   echo "asleep=$(asleep && echo 1 || echo 0)"
   echo "display_dv=$(display_dv && echo 1 || echo 0)"
   echo "display_lldv=$(display_lldv_ok && echo 1 || echo 0)"
-  echo "output=$(cat /sys/class/display/mode)"
+  echo "output=$(cat "$DISPLAY_MODE_FILE" 2>/dev/null)"
   echo "link=$(link)"
-  echo "hdr=$(cat $H/hdmi_hdr_status)"
-  echo "dv=$(tail -1 /sys/class/amdolby_vision/dv_mode | sed 's/current dv_mode = //')"
+  echo "hdr=$(cat "$H/hdmi_hdr_status" 2>/dev/null)"
+  echo "dv=$(tail -1 "$DV_MODE_FILE" 2>/dev/null | sed 's/current dv_mode = //')"
   echo "fel=$(in_session && echo 1 || echo 0)"
   echo "stock_dv=$(stock_dv_env)"
 }
@@ -160,7 +161,7 @@ status() {
 # The box's stock Dolby Vision on/off as saved in the bootloader env (read only; ~0.1 s). The env has
 # two copies: 1 or 0 when they agree, "mixed" when not, "unset" (= on, the stock default) when absent.
 stock_dv_env() {
-  v=$(strings -n 3 /dev/block/by-name/env 2>/dev/null | grep '^dv_enable=' | sort -u)
+  v=$(strings -n 3 "$ENV_BLOCK" 2>/dev/null | grep '^dv_enable=' | sort -u || true)
   case "$v" in '') echo unset;; dv_enable=1) echo 1;; dv_enable=0) echo 0;; *) echo mixed;; esac
 }
 
@@ -170,14 +171,14 @@ stock_dv_env() {
 # no DV, with or without this module (Settings shows no Dolby Vision options then).
 report() {
   status
-  echo "env: $(strings -n 3 /dev/block/by-name/env 2>/dev/null | grep -E '^(dv_enable|dolby_status|user_prefer_dv_type|hdr_priority|hdr_policy|colorattribute|user_colorattribute|outputmode|hdmimode|is.bestmode)=' | sort -u | tr '\n' ' ')"
-  echo "engine: en=$(cat $P/dolby_vision_enable) pol=$(cat $P/dolby_vision_policy) mode=$(cat $P/dolby_vision_mode) ll=$(cat $P/dolby_vision_ll_policy) llout=$(cat $P/dv_ll_output_mode) force_vsvdb=$(cat $P/force_vsvdb) enable_boot=$(cat $DATA/enable_boot 2>/dev/null)"
-  echo "sink: $(cat $H/dv_cap 2>/dev/null | tr '\n' ' ')"
-  echo "dc_cap: $(cat $H/dc_cap 2>/dev/null | tr '\n' ' ')"
-  echo "rawedid: $(tr -d ' \r\n' < $H/rawedid)"
-  echo "stock: $(stockdv 2>/dev/null | tr "\\n" " ")"
-  echo "android: hdr_conversion_mode=$(settings get global hdr_conversion_mode) user_disabled_hdr_formats=$(settings get global user_disabled_hdr_formats) hdr_preference=$(getprop persist.vendor.sys.hdr_preference)"
-  echo "log:"; tail -40 $DATA/log.txt 2>/dev/null
+  echo "env: $(strings -n 3 "$ENV_BLOCK" 2>/dev/null | grep -E '^(dv_enable|dolby_status|user_prefer_dv_type|hdr_priority|hdr_policy|colorattribute|user_colorattribute|outputmode|hdmimode|is.bestmode)=' | sort -u | tr '\n' ' ')"
+  echo "engine: en=$(cat "$P/dolby_vision_enable" 2>/dev/null) pol=$(cat "$P/dolby_vision_policy" 2>/dev/null) mode=$(cat "$P/dolby_vision_mode" 2>/dev/null) ll=$(cat "$P/dolby_vision_ll_policy" 2>/dev/null) llout=$(cat "$P/dv_ll_output_mode" 2>/dev/null) force_vsvdb=$(cat "$P/force_vsvdb" 2>/dev/null) enable_boot=$(cat "$DATA/enable_boot" 2>/dev/null)"
+  echo "sink: $(cat "$H/dv_cap" 2>/dev/null | tr '\n' ' ')"
+  echo "dc_cap: $(cat "$H/dc_cap" 2>/dev/null | tr '\n' ' ')"
+  echo "rawedid: $(tr -d ' \r\n' < "$H/rawedid" 2>/dev/null)"
+  echo "stock: $(stockdv 2>/dev/null | tr '\n' ' ')"
+  echo "android: hdr_conversion_mode=$(settings get global hdr_conversion_mode 2>/dev/null) user_disabled_hdr_formats=$(settings get global user_disabled_hdr_formats 2>/dev/null) hdr_preference=$(getprop persist.vendor.sys.hdr_preference)"
+  echo "log:"; tail -40 "$DATA/log.txt" 2>/dev/null
 }
 
 # The stock Dolby Vision setting, through the vendor's own API (the call the stock Dolby Vision
@@ -186,7 +187,7 @@ report() {
 # systemcontrol saves the setting in the bootloader env, like the stock switch.
 stockdv() {
   case "${1:-get}" in get|on|off) ;; *) echo "usage: dvfelctl stockdv [on|off]"; return 2;; esac
-  CLASSPATH=$MODDIR/dvstock.dex:/vendor/framework/droidlogic.software.core.jar app_process / DvStock "${1:-get}"
+  CLASSPATH="$MODDIR/dvstock.dex:$DROIDLOGIC_JAR" app_process / DvStock "${1:-get}"
 }
 
 # Values are checked against fixed lists, so nothing from the app is ever executed.
@@ -204,8 +205,13 @@ set_keys() {
       *) echo "invalid $kv"; return 2;;
     esac
   done
-  mkdir -p $DATA
-  printf 'MODE=%s\nNITS=%s\nMETA=%s\nBADGE=%s\nWHEN=%s\n' "$MODE" "$NITS" "$META" "$BADGE" "$WHEN" > $CONF.tmp && mv $CONF.tmp $CONF
+  ensure_data_dir
+  if printf 'MODE=%s\nNITS=%s\nMETA=%s\nBADGE=%s\nWHEN=%s\n' "$MODE" "$NITS" "$META" "$BADGE" "$WHEN" > "$CONF.tmp.$$" &&
+     chmod 0600 "$CONF.tmp.$$" && mv -f "$CONF.tmp.$$" "$CONF"; then
+    return 0
+  fi
+  rm -f "$CONF.tmp.$$"
+  return 1
 }
 
 # $1 profile (0 = unknown), $2 FEL|MEL|none, $3 1 = dvfel FEL session (EL composed)
@@ -215,51 +221,104 @@ badge() {
   case "$1" in 0|'') T="Dolby Vision";; *) T="Dolby Vision Profile $1";; esac
   case "$2" in FEL|MEL) T="$T $2";; esac
   [ "$2" = FEL ] && [ "$3" != 1 ] && T="$T  ·  base layer only (not a FEL player)"
-  case "$(cat $DATA/active 2>/dev/null)" in
+  case "$(cat "$DATA/active" 2>/dev/null)" in
     lldv) T="$T  ·  LLDV $NITS nits  ·  sent as HDR10";;
     displayled) T="$T  ·  display-led";;
   esac
-  am broadcast -f 32 -a $APP.BADGE -n $APP/.BadgeReceiver --es text "$T" >/dev/null 2>&1
+  am broadcast -f 32 -a "$APP.BADGE" -n "$APP/.BadgeReceiver" --es text "$T" >/dev/null 2>&1
 }
 
 # The app has no root: it writes request.conf in its own files folder and reads
 # status.txt, which this script writes there with the app's owner and label.
 app_request() {
-  [ -f $APPDIR/request.conf ] || return 0
-  req=$(grep -m1 '^REQ=[0-9]*$' $APPDIR/request.conf | cut -d= -f2)
-  [ -n "$req" ] && [ "$req" != "$(cat $DATA/last_req 2>/dev/null)" ] || return 0
-  echo "$req" > $DATA/last_req
-  args=$(grep -E '^(MODE|NITS|META|BADGE|WHEN)=[a-z0-9A-Z]+$' $APPDIR/request.conf | tr '\n' ' ')
+  [ -f "$APPDIR/request.conf" ] && [ ! -L "$APPDIR/request.conf" ] || return 0
+  req=$(grep -m1 '^REQ=[0-9]*$' "$APPDIR/request.conf" | cut -d= -f2)
+  [ -n "$req" ] && [ "$req" != "$(cat "$DATA/last_req" 2>/dev/null)" ] || return 0
+  atomic_write_text "$DATA/last_req" "$req"
+  args=$(grep -E '^(MODE|NITS|META|BADGE|WHEN)=[a-z0-9A-Z]+$' "$APPDIR/request.conf" | tr '\n' ' ')
+  set -f
   # shellcheck disable=SC2086
-  if set_keys $args; then apply; else log "app: rejected request"; fi
+  if set_keys $args; then set +f; apply; else set +f; log "app: rejected request"; fi
   app_status "$req" force
 }
 
 app_status() {
-  [ -d $APPDIR ] || return 0
-  { status; echo "req=${1:-$(cat $DATA/last_req 2>/dev/null)}"; echo "action=$(cat $DATA/last_action 2>/dev/null)"; echo "action_result=$(cat $DATA/last_action_result 2>/dev/null)"; } > $DATA/status.new
-  [ "$2" = force ] || ! cmp -s $DATA/status.new $DATA/status.app || return 0
-  cp $DATA/status.new $DATA/status.app
-  app_put $DATA/status.new status.txt
+  [ -d "$APPDIR" ] && [ ! -L "$APPDIR" ] || return 0
+  {
+    status
+    echo "req=${1:-$(cat "$DATA/last_req" 2>/dev/null)}"
+    echo "action=$(cat "$DATA/last_action" 2>/dev/null)"
+    echo "action_result=$(cat "$DATA/last_action_result" 2>/dev/null)"
+  } > "$DATA/status.new.$$"
+  if [ "${2:-}" != "force" ] && cmp -s "$DATA/status.new.$$" "$DATA/status.app" 2>/dev/null; then
+    rm -f "$DATA/status.new.$$"
+    return 0
+  fi
+  cp "$DATA/status.new.$$" "$DATA/status.app"
+  app_put "$DATA/status.new.$$" status.txt
+  rm -f "$DATA/status.new.$$"
 }
 
 # Copies $1 into the app's files folder as $2, owned and labelled like the folder.
+# Uses a root-owned 0700 stage directory and rejects symlink traversal on APPDIR/target.
 app_put() {
-  cp "$1" $APPDIR/$2.tmp
-  chown "$(stat -c %u:%g $APPDIR)" $APPDIR/$2.tmp
-  chcon "$(ls -Zd $APPDIR | awk '{print $1}')" $APPDIR/$2.tmp 2>/dev/null
-  chmod 600 $APPDIR/$2.tmp
-  mv $APPDIR/$2.tmp $APPDIR/$2
+  local src="$1" name="$2" parent stage ug ctx=""
+  case "$name" in
+    status.txt|report.txt) ;;
+    *) log "app_put: rejected filename $name"; return 1;;
+  esac
+  [ -f "$src" ] && [ ! -L "$src" ] || return 1
+  parent=${APPDIR%/*}
+  [ -d "$parent" ] && [ ! -L "$parent" ] || { log "app_put: unsafe parent $parent"; return 1; }
+  [ -d "$APPDIR" ] && [ ! -L "$APPDIR" ] || { log "app_put: unsafe appdir $APPDIR"; return 1; }
+  ug=$(stat -c '%u:%g' "$APPDIR" 2>/dev/null || true)
+  case "$ug" in
+    [0-9]*:[0-9]*)
+      case "${ug%%:*}:${ug#*:}" in
+        *[!0-9:]*) log "app_put: bad uid:gid $ug"; return 1;;
+      esac
+      ;;
+    *) log "app_put: stat failed"; return 1;;
+  esac
+  if [ "$_ONN_TEST_MODE" != "1" ] && [ "${ug%%:*}" -eq 0 ]; then
+    log "app_put: refusing root-owned appdir"
+    return 1
+  fi
+  ensure_data_dir
+  mkdir -p "$DATA/.stage"
+  chmod 0700 "$DATA/.stage" 2>/dev/null || true
+  stage="$DATA/.stage/$name.$$"
+  rm -f "$stage"
+  if ! cp "$src" "$stage"; then
+    rm -f "$stage"
+    return 1
+  fi
+  if [ "$_ONN_TEST_MODE" != "1" ]; then
+    chown "$ug" "$stage" || { rm -f "$stage"; return 1; }
+    ctx=$(ls -Zd "$APPDIR" 2>/dev/null | awk '{print $1}' || true)
+    case "$ctx" in
+      u:object_r:*) chcon "$ctx" "$stage" 2>/dev/null || true;;
+    esac
+  fi
+  chmod 0600 "$stage" || { rm -f "$stage"; return 1; }
+  if [ -L "$APPDIR/$name" ]; then
+    log "app_put: removing pre-existing symlink at $APPDIR/$name"
+    rm -f "$APPDIR/$name"
+  elif [ -d "$APPDIR/$name" ]; then
+    log "app_put: removing pre-existing directory at $APPDIR/$name"
+    rm -rf "$APPDIR/$name"
+  fi
+  mv -f "$stage" "$APPDIR/$name" || { rm -f "$stage"; return 1; }
 }
 
 # Everything for a bug report in one file: the report, the driver counters, the module's kernel
 # messages and the whole log.
 fullreport() {
-  echo "dvfelctl report, $(date '+%Y-%m-%d %H:%M:%S'), module $(grep -m1 '^version=' $MODDIR/module.prop | cut -d= -f2)"
+  echo "dvfelctl report, $(date '+%Y-%m-%d %H:%M:%S'), module $(grep -m1 '^version=' "$MODDIR/module.prop" | cut -d= -f2)"
   report
-  echo; echo "stats:"; cat /sys/kernel/debug/dvfel/stats 2>/dev/null
+  echo; echo "stats:"; cat "$DEBUG_DIR/stats" 2>/dev/null
   echo; echo "dmesg (dvfel):"; dmesg 2>/dev/null | grep -iE 'dvfel|lldv' | tail -150
-  echo; echo "full log:"; cat $DATA/log.txt.old $DATA/log.txt 2>/dev/null | tail -3000
+  echo; echo "full log:"; cat "$DATA/log.txt.old" "$DATA/log.txt" 2>/dev/null | tail -3000
 }
 
 # Buttons in the app: it writes action.req (ACTION=<name>, REQ=<number>); the result goes back in
@@ -269,24 +328,28 @@ fullreport() {
 #                systemcontrol saves it in the bootloader env). The app offers it only while the setting
 #                is off and the display reports Dolby Vision; it runs only when the user presses it.
 app_action() {
-  req=$(grep -m1 '^REQ=[0-9]*$' $APPDIR/action.req | cut -d= -f2)
-  action=$(grep -m1 '^ACTION=[a-z_]*$' $APPDIR/action.req | cut -d= -f2)
+  [ -f "$APPDIR/action.req" ] && [ ! -L "$APPDIR/action.req" ] || return 0
+  req=$(grep -m1 '^REQ=[0-9]*$' "$APPDIR/action.req" | cut -d= -f2)
+  action=$(grep -m1 '^ACTION=[a-z_]*$' "$APPDIR/action.req" | cut -d= -f2)
   [ -n "$req" ] || return 0
   case "$action" in
     report)
-      fullreport > $DATA/report.txt 2>&1
-      app_put $DATA/report.txt report.txt
-      res=ok; log "app: bug report saved";;
+      fullreport > "$DATA/report.txt" 2>&1
+      if app_put "$DATA/report.txt" report.txt; then
+        res=ok; log "app: bug report saved"
+      else
+        res="failed"; log "app: bug report save failed"
+      fi;;
     stockdv_on)
       if asleep; then res="display asleep"
       else
-        stockdv on >> $DATA/log.txt 2>&1
+        stockdv on >> "$DATA/log.txt" 2>&1
         res="dv_enable=$(stock_dv_env)"; log "app: stock Dolby Vision on requested, now $res"
       fi;;
     *) res="unknown action"; log "app: rejected action";;
   esac
-  echo "$res" > $DATA/last_action_result
-  echo "$req" > $DATA/last_action
+  atomic_write_text "$DATA/last_action_result" "$res"
+  atomic_write_text "$DATA/last_action" "$req"
   app_status "" force
 }
 
@@ -304,53 +367,68 @@ FAST_POLL=0.25
 FAST_TICKS=80
 # Builtins only (read, test, echo): runs every tick, also during a FEL play.
 engine_check() {
-  IFS= read -r act < $DATA/active 2>/dev/null
+  IFS= read -r act < "$DATA/active" 2>/dev/null
   [ "$act" = lldv ] || return 0
   # Display mode changes can switch the Dolby Vision engine off or force SDR.
-  IFS= read -r v < $P/dolby_vision_enable
-  [ "$v" = Y ] || { echo Y > $P/dolby_vision_enable; read -r up _ < /proc/uptime; log "monitor: engine back on (uptime $up)"; }
-  IFS= read -r v < $P/dolby_vision_policy
-  [ "$v" = "$LPOL" ] || { echo $LPOL > $P/dolby_vision_policy; read -r up _ < /proc/uptime; log "monitor: policy back to $LPOL (uptime $up)"; }
+  IFS= read -r v < "$P/dolby_vision_enable"
+  [ "$v" = Y ] || { echo Y > "$P/dolby_vision_enable"; read -r up _ < "$PROC_ROOT/uptime"; log "monitor: engine back on (uptime $up)"; }
+  IFS= read -r v < "$P/dolby_vision_policy"
+  [ "$v" = "$LPOL" ] || { echo "$LPOL" > "$P/dolby_vision_policy"; read -r up _ < "$PROC_ROOT/uptime"; log "monitor: policy back to $LPOL (uptime $up)"; }
   # When the box's stock Dolby Vision setting is on (env dv_enable=1: a Dolby Vision TV on LLDV), the
   # stock display policy re-picks a DV type at every mode change and can set the LL policy to 0: the core
   # then sends standard DV (IPT tunnel) under our HDR10 signalling (wrong picture). Keep it low latency.
-  IFS= read -r v < $P/dolby_vision_ll_policy
-  [ "$v" = 1 ] || { echo 1 > $P/dolby_vision_ll_policy; read -r up _ < /proc/uptime; log "monitor: LL policy back to 1 (uptime $up)"; }
-  IFS= read -r v < $P/dv_ll_output_mode
-  [ "$v" = 2 ] || { echo 2 > $P/dv_ll_output_mode; read -r up _ < /proc/uptime; log "monitor: LL output back to 2 (uptime $up)"; }
+  IFS= read -r v < "$P/dolby_vision_ll_policy"
+  [ "$v" = 1 ] || { echo 1 > "$P/dolby_vision_ll_policy"; read -r up _ < "$PROC_ROOT/uptime"; log "monitor: LL policy back to 1 (uptime $up)"; }
+  IFS= read -r v < "$P/dv_ll_output_mode"
+  [ "$v" = 2 ] || { echo 2 > "$P/dv_ll_output_mode"; read -r up _ < "$PROC_ROOT/uptime"; log "monitor: LL output back to 2 (uptime $up)"; }
 }
 engine_watch() {
   i=0
   while [ $i -lt $FAST_TICKS ]; do sleep $FAST_POLL; engine_check; i=$((i + 1)); done
 }
 monitor() {
-  was_asleep=0; was_fel=0; last_state=; tick=0; last_mode=
-  mark=$DATA/req_mark
-  DVS=/sys/kernel/debug/dvfel/dvstream
-  dvs_last=; IFS=' ' read -r dvs_last _ < $DVS 2>/dev/null
+  local oldpid=""
+  ensure_data_dir
+  if [ -f "$DATA/monitor.pid" ] && [ ! -L "$DATA/monitor.pid" ]; then
+    IFS= read -r oldpid < "$DATA/monitor.pid" 2>/dev/null || true
+    case "$oldpid" in
+      ""|*[!0-9]*) ;;
+      *)
+        if [ "$oldpid" != "$$" ] && [ -r "$PROC_ROOT/$oldpid/cmdline" ] &&
+           tr '\0' ' ' < "$PROC_ROOT/$oldpid/cmdline" 2>/dev/null | grep -q 'dvfelctl.*monitor'; then
+          kill "$oldpid" 2>/dev/null || true
+        fi
+        ;;
+    esac
+  fi
+  atomic_write_text "$DATA/monitor.pid" "$$"
+  was_asleep=0; was_fel=0; last_state=; tick=0; last_mode=; dvs_badge=0
+  mark="$DATA/req_mark"
+  DVS="$DEBUG_DIR/dvstream"
+  dvs_last=; IFS=' ' read -r dvs_last _ < "$DVS" 2>/dev/null
   load
   while true; do
     sleep $POLL
-    [ -e $M/lldv_hdr10 ] || continue
-    IFS= read -r mode < /sys/class/display/mode
+    [ -e "$M/lldv_hdr10" ] || continue
+    IFS= read -r mode < "$DISPLAY_MODE_FILE"
     if [ "$mode" = dummy_l ]; then was_asleep=1; continue; fi
     # A refresh switch (any player, FEL or not) is where the stock policy undoes the LLDV settings:
     # check fast for a while after it.
     if [ -n "$last_mode" ] && [ "$mode" != "$last_mode" ] && [ $was_asleep = 0 ]; then
-      IFS= read -r act < $DATA/active 2>/dev/null
+      IFS= read -r act < "$DATA/active" 2>/dev/null
       [ "$act" = lldv ] && engine_watch &
     fi
     last_mode=$mode
     if [ $was_asleep = 1 ]; then was_asleep=0; sleep 4; load; apply; last_state=; fi
     # settings changed from the command line (dvfelctl set): engine_check must use the new policy
-    cw=; while IFS= read -r kv; do case "$kv" in WHEN=*) cw=${kv#WHEN=};; esac; done < $CONF
+    cw=; [ -f "$CONF" ] && while IFS= read -r kv; do case "$kv" in WHEN=*) cw=${kv#WHEN=};; esac; done < "$CONF"
     [ -n "$cw" ] && [ "$cw" != "$WHEN" ] && load
     # first, before anything that forks or waits
     engine_check
-    IFS= read -r l < /sys/kernel/debug/dvfel/stats 2>/dev/null
+    IFS= read -r l < "$DEBUG_DIR/stats" 2>/dev/null
     case "$l" in "fixes session 1"*) fel=1;; *) fel=0;; esac
     # Every new Dolby Vision stream (any player, any profile) gets the badge.
-    IFS=' ' read -r dvs_seq dvs_prof dvs_el dvs_sess < $DVS 2>/dev/null
+    IFS=' ' read -r dvs_seq dvs_prof dvs_el dvs_sess < "$DVS" 2>/dev/null
     if [ -n "$dvs_seq" ] && [ "$dvs_seq" != "$dvs_last" ]; then
       dvs_last=$dvs_seq
       [ "$dvs_seq" != 0 ] && dvs_badge=1
@@ -362,12 +440,12 @@ monitor() {
     # (engine_check above also runs during a FEL play: a player that switches the refresh rate
     # after its session started, Syncler, turns the engine off mid-play.)
     if [ $fel = 1 ] && [ $was_fel = 1 ]; then continue; fi
-    if [ -f $APPDIR/request.conf ] && [ $APPDIR/request.conf -nt $mark ]; then
-      app_request; : > $mark; load; last_state=
+    if [ -f "$APPDIR/request.conf" ] && [ ! -L "$APPDIR/request.conf" ] && [ "$APPDIR/request.conf" -nt "$mark" ]; then
+      app_request; : > "$mark"; load; last_state=
     fi
     # (busybox: -nt is false while the mark does not exist yet)
-    if [ -f $APPDIR/action.req ] && { [ ! -e $DATA/action_mark ] || [ $APPDIR/action.req -nt $DATA/action_mark ]; }; then
-      : > $DATA/action_mark; app_action
+    if [ -f "$APPDIR/action.req" ] && [ ! -L "$APPDIR/action.req" ] && { [ ! -e "$DATA/action_mark" ] || [ "$APPDIR/action.req" -nt "$DATA/action_mark" ]; }; then
+      : > "$DATA/action_mark"; app_action
     fi
     if [ $fel = 1 ] && [ $was_fel = 0 ]; then
       engine_watch &
@@ -386,13 +464,17 @@ monitor() {
   done
 }
 
-case "$1" in
+case "${1:-}" in
   get) load; printf 'MODE=%s\nNITS=%s\nMETA=%s\nBADGE=%s\nWHEN=%s\n' "$MODE" "$NITS" "$META" "$BADGE" "$WHEN";;
   set) shift; set_keys "$@";;
   apply) apply;;
   status) status;;
-  report) if [ "$2" = full ]; then fullreport; else report; fi;;
+  report) if [ "${2:-}" = full ]; then fullreport; else report; fi;;
   stockdv) shift; stockdv "$@";;
   monitor) monitor;;
+  edid-has-dv) edid_has_dv;;
+  app-request) app_request;;
+  app-action) app_action;;
+  app-status) app_status "" "${2:-}";;
   *) echo "usage: dvfelctl get | set KEY=VALUE... | apply | status | report [full] | stockdv [on|off] | monitor"; exit 2;;
 esac

@@ -1,17 +1,27 @@
 #!/usr/bin/env bash
-# Package the Magisk module zip: kernel module, scripts and the settings app.
+# Package the Magisk/KernelSU/APatch module zip without mutating tracked module source dirs.
 set -euo pipefail
 R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 M=$R/magisk/onn_dvfel
-cp "$R/dist/dvfel.ko" "$M/dvfel.ko"
-sed 's#^SAVED=/data/local/tmp/lldv.saved#SAVED=/data/adb/onn_dvfel/lldv.saved#' "$R/tests/lldv_setup_device.sh" > "$M/lldv_setup.sh"
-grep -q '^SAVED=/data/adb/onn_dvfel/lldv.saved' "$M/lldv_setup.sh"
-cp "$R/player/build/DvfelSettings.apk" "$M/system/app/DvfelSettings/DvfelSettings.apk"
-cp "$R/player/build/dvstock.dex" "$M/dvstock.dex"
-for f in service.sh dvfelctl lldv_setup.sh customize.sh; do sh -n "$M/$f"; done
-OUT=$R/dist/onn-dvfel-magisk-$(grep ^version= "$M/module.prop" | cut -d= -f2).zip
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/onn_dvfel_stage.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+
+cp -a "$M/." "$STAGE/"
+cp "$R/dist/dvfel.ko" "$STAGE/dvfel.ko"
+sed 's#^  SAVED=/data/local/tmp/lldv.saved#  SAVED=/data/adb/onn_dvfel/lldv.saved#' \
+  "$R/tests/lldv_setup_device.sh" > "$STAGE/lldv_setup.sh"
+grep -q '^  SAVED=/data/adb/onn_dvfel/lldv.saved' "$STAGE/lldv_setup.sh"
+mkdir -p "$STAGE/system/app/DvfelSettings"
+cp "$R/player/build/DvfelSettings.apk" "$STAGE/system/app/DvfelSettings/DvfelSettings.apk"
+cp "$R/player/build/dvstock.dex" "$STAGE/dvstock.dex"
+
+for f in service.sh dvfelctl lldv_setup.sh customize.sh uninstall.sh common/constants.sh common/compat.sh; do
+  sh -n "$STAGE/$f"
+done
+
+OUT=$R/dist/onn-dvfel-magisk-$(grep ^version= "$STAGE/module.prop" | cut -d= -f2).zip
 rm -f "$OUT"
-python3 -I - "$M" "$OUT" <<'PY'
+python3 -I - "$STAGE" "$OUT" <<'PY'
 import os, sys, zipfile
 src, out = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:

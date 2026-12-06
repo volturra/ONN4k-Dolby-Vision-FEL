@@ -35,19 +35,22 @@ trap 'rm -rf "$TMP"' EXIT
 make_env() {
   local name="$1"
   local E="$TMP/$name"
-  mkdir -p "$E/mod/common" "$E/bin" "$E/data" "$E/app/files" \
-    "$E/sys_aml" "$E/sys_hdmitx" "$E/sys_dvfel" "$E/proc" "$E/debug" "$E/adb/magisk"
+  mkdir -p "$E/mod/common" "$E/mod/bin" "$E/bin" "$E/data" "$E/app/files" \
+    "$E/sys_aml" "$E/sys_hdmitx" "$E/sys_dvfel" "$E/proc" "$E/debug" "$E/adb/magisk" \
+    "$E/vendor_lib"
   cp -a "$MOD_SRC/." "$E/mod/"
   cp "$LLDV_SRC" "$E/mod/lldv_setup.sh"
   : > "$E/mod/dvfel.ko"
-  chmod 0755 "$E/mod/service.sh" "$E/mod/dvfelctl" "$E/mod/lldv_setup.sh"
+  chmod 0755 "$E/mod/post-fs-data.sh" "$E/mod/service.sh" "$E/mod/dvfelctl" "$E/mod/lldv_setup.sh"
 
   printf 'jarvis2\n' > "$E/prop_dev"
   printf '5.15.196-android14-11-g3d26c188ef7e-ab14657224\n' > "$E/prop_rel"
   printf '15640252\n' > "$E/prop_fw"
   printf '1\n' > "$E/prop_boot"
+  printf 'true\n' > "$E/prop_aisr"
   printf 'boot-111\n' > "$E/proc/boot_id"
   : > "$E/proc/modules"
+  printf '10 1 0:1 / /vendor rw - ext4 /dev/block/vendor rw\n' > "$E/proc/mountinfo"
   printf '123.45 67.89\n' > "$E/proc/uptime"
   printf '2160p60hz\n' > "$E/display_mode"
   printf 'current dv_mode = BYPASS\n' > "$E/dv_mode"
@@ -60,6 +63,12 @@ make_env() {
   printf '0\n' > "$E/sys_aml/dv_ll_output_mode"
   printf '0\n' > "$E/sys_aml/force_vsvdb"
   printf '0\n' > "$E/sys_aml/dolby_vision_status"
+  printf '127\n' > "$E/sys_aml/aipq_en"
+  printf '0\n' > "$E/sys_aml/dnlp_en"
+  printf '1\n' > "$E/sys_aml/dnlp_en_2"
+  printf '1\n' > "$E/sys_aml/dnlp_en_dsw"
+  printf 'STOCK_VDEC\n' > "$E/vendor_lib/libcodec2_aml_video_decoder.so"
+  printf 'STOCK_STORE\n' > "$E/vendor_lib/libvendor_c2componentstore.so"
   printf '2026.12.04.1\n' > "$E/dvfel_version"
   printf '422,12bit\n444,8bit\n' > "$E/sys_hdmitx/dc_cap"
   printf 'SMPTE ST 2084: 1\n' > "$E/sys_hdmitx/hdr_cap"
@@ -79,8 +88,17 @@ case "\$1" in
   ro.product.device) cat "$E/prop_dev";;
   ro.build.version.incremental) cat "$E/prop_fw";;
   sys.boot_completed) cat "$E/prop_boot";;
+  persist.vendor.sys.aisr) cat "$E/prop_aisr";;
   *) echo "";;
 esac
+EOF
+  cat > "$E/bin/setprop" <<EOF
+#!/bin/sh
+echo "setprop \$*" >> "$E/calls.log"
+if [ "\$1" = "persist.vendor.sys.aisr" ]; then
+  printf '%s\n' "\$2" > "$E/prop_aisr"
+fi
+exit 0
 EOF
   cat > "$E/bin/uname" <<EOF
 #!/bin/sh
@@ -115,14 +133,65 @@ EOF
 echo "sepolicy \$*" >> "$E/calls.log"
 exit 0
 EOF
-  for cmd in mountpoint mount pm appops dumpsys dmesg cmd am settings app_process; do
+  cat > "$E/bin/mount" <<EOF
+#!/bin/sh
+echo "mount \$*" >> "$E/calls.log"
+if [ "\${1:-}" = "-o" ] && [ "\${2:-}" = "bind" ]; then
+  src="\$3"; dst="\$4"
+  cp "\$src" "\$dst"
+  awk -v t="\$dst" '\$5 != t { print }' "$E/proc/mountinfo" > "$E/proc/mountinfo.tmp"
+  printf '99 10 0:2 %s %s ro - ext4 /dev/block/userdata rw\n' "\$src" "\$dst" >> "$E/proc/mountinfo.tmp"
+  mv -f "$E/proc/mountinfo.tmp" "$E/proc/mountinfo"
+fi
+exit 0
+EOF
+  cat > "$E/bin/umount" <<EOF
+#!/bin/sh
+echo "umount \$*" >> "$E/calls.log"
+tgt="\${1:-}"
+[ "\$tgt" = "-l" ] && tgt="\${2:-}"
+awk -v t="\$tgt" '\$5 != t { print }' "$E/proc/mountinfo" > "$E/proc/mountinfo.tmp"
+mv -f "$E/proc/mountinfo.tmp" "$E/proc/mountinfo"
+case "\$tgt" in
+  *libcodec2_aml_video_decoder.so) printf 'STOCK_VDEC\n' > "\$tgt" ;;
+  *libvendor_c2componentstore.so) printf 'STOCK_STORE\n' > "\$tgt" ;;
+esac
+exit 0
+EOF
+  cat > "$E/mod/bin/video_patcher" <<EOF
+#!/bin/sh
+echo "video_patcher \$*" >> "$E/calls.log"
+[ -f "$E/fail_video_patcher" ] && exit 1
+case "\$1" in
+  check-dvp7)
+    if grep -q 'PATCHED_VDEC' "\$2" 2>/dev/null; then echo patched; exit 0; fi
+    if grep -q 'STOCK_VDEC' "\$2" 2>/dev/null; then echo stock; exit 0; fi
+    exit 1;;
+  check-vc1)
+    if grep -q 'PATCHED_STORE' "\$2" 2>/dev/null; then echo patched; exit 0; fi
+    if grep -q 'STOCK_STORE' "\$2" 2>/dev/null; then echo stock; exit 0; fi
+    exit 1;;
+  patch-dvp7)
+    grep -q 'PATCHED_VDEC' "\$2" 2>/dev/null && exit 3
+    grep -q 'STOCK_VDEC' "\$2" 2>/dev/null || exit 1
+    printf 'PATCHED_VDEC\n' > "\$3"
+    exit 0;;
+  patch-vc1)
+    grep -q 'PATCHED_STORE' "\$2" 2>/dev/null && exit 3
+    grep -q 'STOCK_STORE' "\$2" 2>/dev/null || exit 1
+    printf 'PATCHED_STORE\n' > "\$3"
+    exit 0;;
+  *) exit 2;;
+esac
+EOF
+  for cmd in mountpoint pm appops dumpsys dmesg cmd am settings app_process; do
     cat > "$E/bin/$cmd" <<EOF
 #!/bin/sh
 echo "$cmd \$*" >> "$E/calls.log"
 exit 0
 EOF
   done
-  chmod +x "$E/bin/"*
+  chmod +x "$E/bin/"* "$E/mod/bin/video_patcher"
   printf '%s\n' "$E"
 }
 
@@ -148,6 +217,8 @@ run_in_env() {
   MODULES_FILE="$E/proc/modules" \
   BOOT_ID_FILE="$E/proc/boot_id" \
   ENV_BLOCK="$E/env_block" \
+  VENDOR_LIB_DIR="$E/vendor_lib" \
+  MOUNTINFO_FILE="$E/proc/mountinfo" \
   SEPOLICY_TOOL="$E/bin/sepolicy_tool" \
   ONN_BOOT_POLL_SLEEP=0 \
   ONN_BOOT_SETTLE_SLEEP=0 \
@@ -325,7 +396,7 @@ fi
 # Test uninstall.sh removes DATA state cleanly
 E7=$(make_env uninstall_clean)
 printf '1\n' > "$E7/data/locked_out"
-DATA="$E7/data" sh "$E7/mod/uninstall.sh"
+run_in_env "$E7" sh "$E7/mod/uninstall.sh"
 assert_no_file "$E7/data" "uninstall.sh cleans DATA state directory"
 
 # 7. lldv_setup.sh safe SAVED parser + preflight check
@@ -336,6 +407,133 @@ assert_no_file "$E6/pwned_lldv" "lldv_setup.sh restore does not execute shell in
 run_in_env "$E6" sh "$E6/mod/lldv_setup.sh" check | grep -q 'SUPPORTED: 422,12bit' \
   && ok "lldv_setup.sh check reports SUPPORTED on 422,12bit HDR10 sink" \
   || err "lldv_setup.sh check failed"
+
+# 8. Opt-in DV_P7, VC1_HW, PQ_PURIST, post-fs-data.sh, and uninstall.sh restoration
+E8=$(make_env video_pq_opts)
+# Default fast-exit in post-fs-data.sh when DV_P7=0 and VC1_HW=0
+run_in_env "$E8" sh "$E8/mod/post-fs-data.sh"
+if grep -q 'video_patcher' "$E8/calls.log"; then
+  err "post-fs-data.sh should not invoke video_patcher when DV_P7=0 and VC1_HW=0"
+else
+  ok "post-fs-data.sh fast-exits on stock defaults (DV_P7=0 VC1_HW=0)"
+fi
+
+# Reject invalid opt-in values
+if run_in_env "$E8" sh "$E8/mod/dvfelctl" set DV_P7=2 2>/dev/null; then
+  err "dvfelctl set should reject DV_P7=2"
+else
+  ok "dvfelctl set rejects invalid DV_P7=2"
+fi
+
+# Enable Purist PQ -> snapshots and disables AISR/AIPQ/DNLP, then restores on PQ_PURIST=0
+run_in_env "$E8" sh "$E8/mod/dvfelctl" set PQ_PURIST=1
+run_in_env "$E8" sh "$E8/mod/dvfelctl" apply-pq
+assert_eq "$(cat "$E8/prop_aisr")" "false" "apply-pq sets persist.vendor.sys.aisr=false"
+assert_eq "$(cat "$E8/sys_aml/aipq_en")" "0" "apply-pq sets aipq_en=0"
+assert_eq "$(cat "$E8/sys_aml/dnlp_en_2")" "0" "apply-pq sets dnlp_en_2=0"
+assert_eq "$(cat "$E8/sys_aml/dnlp_en_dsw")" "0" "apply-pq sets dnlp_en_dsw=0"
+assert_file "$E8/data/pq.saved" "apply-pq snapshots stock PQ values"
+ST_PQ=$(run_in_env "$E8" sh "$E8/mod/dvfelctl" status)
+assert_eq "$(printf '%s\n' "$ST_PQ" | grep '^pq_purist_active=')" "pq_purist_active=1" "status reports pq_purist_active=1"
+
+run_in_env "$E8" sh "$E8/mod/dvfelctl" set PQ_PURIST=0
+run_in_env "$E8" sh "$E8/mod/dvfelctl" apply-pq
+assert_eq "$(cat "$E8/prop_aisr")" "true" "apply-pq restores persist.vendor.sys.aisr=true"
+assert_eq "$(cat "$E8/sys_aml/aipq_en")" "127" "apply-pq restores aipq_en=127"
+assert_eq "$(cat "$E8/sys_aml/dnlp_en_2")" "1" "apply-pq restores dnlp_en_2=1"
+assert_no_file "$E8/data/pq.saved" "apply-pq removes pq.saved after restore"
+
+# Symlink / injection safety on pq.saved
+printf 'AISR=$(touch %s/pwned_pq)\nAIPQ_EN=999;id\n' "$E8" > "$E8/data/pq.saved"
+run_in_env "$E8" sh "$E8/mod/dvfelctl" apply-pq
+assert_no_file "$E8/pwned_pq" "read_pq_saved does not execute shell in pq.saved"
+
+# Enable DV_P7=1 & VC1_HW=1 via app_request + apply-video
+cat > "$E8/app/files/request.conf" <<'EOF'
+DV_P7=1
+VC1_HW=1
+PQ_PURIST=1
+REQ=901
+EOF
+: > "$E8/calls.log"
+run_in_env "$E8" sh "$E8/mod/dvfelctl" app-request
+assert_grep 'mount -o bind .*libcodec2_aml_video_decoder\.so' "$E8/calls.log" "apply-video bind-mounts patched vdec lib"
+assert_grep 'mount -o bind .*libvendor_c2componentstore\.so' "$E8/calls.log" "apply-video bind-mounts patched store lib"
+assert_grep 'setprop ctl\.restart android-hardware-media-c2-hal-1-2' "$E8/calls.log" "apply-video restarts media c2 HAL"
+assert_grep 'PATCHED_VDEC' "$E8/vendor_lib/libcodec2_aml_video_decoder.so" "active vdec target has patched payload"
+assert_grep 'PATCHED_STORE' "$E8/vendor_lib/libvendor_c2componentstore.so" "active store target has patched payload"
+
+# Idempotent second apply-video does NOT remount or restart services
+: > "$E8/calls.log"
+run_in_env "$E8" sh "$E8/mod/dvfelctl" apply-video
+if grep -qE '^(mount|umount|setprop ctl\.restart)' "$E8/calls.log"; then
+  err "idempotent apply-video should not remount or restart media services"
+else
+  ok "idempotent apply-video is a no-op when already active"
+fi
+
+# During active FEL session, disabling defers media restart cleanly
+printf 'fixes session 1\n' > "$E8/debug/stats"
+: > "$E8/calls.log"
+run_in_env "$E8" sh "$E8/mod/dvfelctl" set DV_P7=0
+run_in_env "$E8" sh "$E8/mod/dvfelctl" apply-video
+assert_grep 'umount .*libcodec2_aml_video_decoder\.so' "$E8/calls.log" "disabling DV_P7 unmounts bind-mount"
+assert_file "$E8/data/video_restart_pending" "media restart deferred while FEL session active"
+if grep -q 'ctl\.restart' "$E8/calls.log"; then
+  err "apply-video must not restart media while FEL session is active"
+else
+  ok "apply-video skips media restart during active FEL session"
+fi
+
+# post-fs-data.sh runs apply-video --boot (no ctl.restart) when VC1_HW=1, unless locked_out
+: > "$E8/calls.log"
+run_in_env "$E8" sh "$E8/mod/post-fs-data.sh"
+if grep -q 'ctl\.restart' "$E8/calls.log"; then
+  err "post-fs-data.sh (--boot) must not issue ctl.restart"
+else
+  ok "post-fs-data.sh patches and mounts without ctl.restart"
+fi
+printf 'panic_count=2\n' > "$E8/data/locked_out"
+: > "$E8/calls.log"
+run_in_env "$E8" sh "$E8/mod/post-fs-data.sh"
+if grep -q 'video_patcher' "$E8/calls.log"; then
+  err "post-fs-data.sh must skip when module is locked out"
+else
+  ok "post-fs-data.sh skips video mounts when locked out"
+fi
+rm -f "$E8/data/locked_out"
+
+# Fail-closed when video_patcher fails & preserves already-active mount cleanly
+ln -s "$E8/secret_dir" "$E8/data/patched" 2>/dev/null || true
+printf '1\n' > "$E8/fail_video_patcher"
+: > "$E8/calls.log"
+run_in_env "$E8" sh "$E8/mod/dvfelctl" set DV_P7=1
+if run_in_env "$E8" sh "$E8/mod/dvfelctl" apply-video; then
+  err "apply-video should fail closed when video_patcher errors"
+else
+  ok "apply-video fails closed when video_patcher fails"
+fi
+if grep -q '^umount ' "$E8/calls.log"; then
+  err "apply-video must not unmount active VC-1 bind-mount on video_patcher error"
+else
+  ok "apply-video preserves existing bind-mount when video_patcher errors"
+fi
+printf '1\n' > "$E8/sys_aml/dnlp_en_dsw"
+ST_PQ2=$(run_in_env "$E8" sh "$E8/mod/dvfelctl" status)
+assert_eq "$(printf '%s\n' "$ST_PQ2" | grep '^pq_purist_active=')" "pq_purist_active=0" "pq_purist_active checks dnlp_en_dsw=0"
+rm -f "$E8/fail_video_patcher"
+run_in_env "$E8" sh "$E8/mod/dvfelctl" apply-video
+if [ -L "$E8/data/patched" ]; then
+  err "apply-video left symlink at DATA/patched"
+else
+  ok "apply-video replaces symlinked DATA/patched safely"
+fi
+
+# uninstall.sh restores AISR/sysfs from pq.saved and unmounts active bind-mounts
+run_in_env "$E8" sh "$E8/mod/uninstall.sh"
+assert_eq "$(cat "$E8/prop_aisr")" "true" "uninstall.sh restores persist.vendor.sys.aisr=true"
+assert_no_file "$E8/data" "uninstall.sh removes DATA state after restore"
+assert_grep 'STOCK_STORE' "$E8/vendor_lib/libvendor_c2componentstore.so" "uninstall.sh unmounted patched store lib"
 
 printf 'TOTAL PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

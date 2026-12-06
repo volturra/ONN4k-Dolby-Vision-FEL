@@ -126,12 +126,19 @@ MODULES_FILE=$(cfg_val "$DEFAULT_MODULES_FILE" "${MODULES_FILE:-}")
 BOOT_ID_FILE=$(cfg_val "$DEFAULT_BOOT_ID_FILE" "${BOOT_ID_FILE:-}")
 ENV_BLOCK=$(cfg_val "$DEFAULT_ENV_BLOCK" "${ENV_BLOCK:-}")
 DROIDLOGIC_JAR=$(cfg_val "$DEFAULT_DROIDLOGIC_JAR" "${DROIDLOGIC_JAR:-}")
+VENDOR_LIB_DIR=$(cfg_val "$DEFAULT_VENDOR_LIB_DIR" "${VENDOR_LIB_DIR:-}")
+C2_VDEC_LIB="$VENDOR_LIB_DIR/$DEFAULT_C2_VDEC_SO"
+C2_STORE_LIB="$VENDOR_LIB_DIR/$DEFAULT_C2_STORE_SO"
+MOUNTINFO_FILE=$(cfg_val "$DEFAULT_MOUNTINFO_FILE" "${MOUNTINFO_FILE:-}")
+AISR_PROP=$(cfg_val "$DEFAULT_AISR_PROP" "${AISR_PROP:-}")
 
 PANIC_PENDING="$DATA/insmod.pending"
 PANIC_COUNT_FILE="$DATA/panic_count"
 LOCKED_OUT_FILE="$DATA/locked_out"
 GOOD_KO_FILE="$DATA/dvfel-good.ko"
 GOOD_REL_FILE="$DATA/dvfel-good.rel"
+PATCHED_DIR="$DATA/patched"
+PQ_SAVED_FILE="$DATA/pq.saved"
 PANIC_RECOVERY_KO=""
 _CR=$(printf '\r')
 
@@ -386,6 +393,7 @@ panic_guard_reset() {
 read_settings_conf() {
 	local conf="$1" line k v
 	MODE=auto; NITS=499; META=A; BADGE=1; WHEN=content
+	DV_P7=0; VC1_HW=0; PQ_PURIST=0
 	[ -f "$conf" ] && [ ! -L "$conf" ] || {
 		LPOL=1
 		return 0
@@ -401,6 +409,9 @@ read_settings_conf() {
 		BADGE=0 | BADGE=1) BADGE=$v ;;
 		WHEN=content) WHEN=content ;;
 		WHEN=playback | WHEN=always) WHEN=always ;;
+		DV_P7=0 | DV_P7=1) DV_P7=$v ;;
+		VC1_HW=0 | VC1_HW=1) VC1_HW=$v ;;
+		PQ_PURIST=0 | PQ_PURIST=1) PQ_PURIST=$v ;;
 		esac
 	done < "$conf"
 	case "$WHEN" in
@@ -408,6 +419,71 @@ read_settings_conf() {
 	*) WHEN=content; LPOL=1 ;;
 	esac
 	return 0
+}
+
+# Parse saved PQ parameters safely without sourcing shell code.
+read_pq_saved() {
+	local saved="$1" k v
+	PQ_SAVED_AISR=""
+	PQ_SAVED_AIPQ=""
+	PQ_SAVED_DNLP=""
+	PQ_SAVED_DNLP2=""
+	PQ_SAVED_DNLP_DSW=""
+	[ -f "$saved" ] && [ ! -L "$saved" ] || return 0
+	while IFS='=' read -r k v || [ -n "$k" ]; do
+		k=${k%%#*}
+		case "$k" in "" | *[[:space:]]*) continue ;; esac
+		v=${v%"$_CR"}
+		case "$k=$v" in
+		AISR=true | AISR=false | AISR=1 | AISR=0) PQ_SAVED_AISR=$v ;;
+		esac
+		case "$v" in
+		"" | *[!0-9]*) continue ;;
+		esac
+		case "$k" in
+		AIPQ_EN) PQ_SAVED_AIPQ=$v ;;
+		DNLP_EN) PQ_SAVED_DNLP=$v ;;
+		DNLP_EN_2) PQ_SAVED_DNLP2=$v ;;
+		DNLP_EN_DSW) PQ_SAVED_DNLP_DSW=$v ;;
+		esac
+	done < "$saved"
+	return 0
+}
+
+in_root_mntns() {
+	if [ "$_ONN_TEST_MODE" = "1" ]; then
+		"$@"
+		return $?
+	fi
+	if command -v nsenter >/dev/null 2>&1; then
+		nsenter -t 1 -m -- "$@"
+	else
+		"$@"
+	fi
+}
+
+set_prop_val() {
+	local key="$1" val="$2" rtool=""
+	if setprop "$key" "$val" 2>/dev/null; then
+		if [ "$_ONN_TEST_MODE" = "1" ] || [ "$(getprop "$key" 2>/dev/null || true)" = "$val" ]; then
+			return 0
+		fi
+	fi
+	if [ "$_ONN_TEST_MODE" = "1" ]; then
+		return 1
+	fi
+	rtool=$(find_manager_tool resetprop || command -v resetprop 2>/dev/null || true)
+	if [ -n "$rtool" ] && [ -x "$rtool" ]; then
+		"$rtool" "$key" "$val"
+		return $?
+	fi
+	return 1
+}
+
+is_bind_mounted() {
+	local target="$1"
+	[ -n "$target" ] && [ -r "$MOUNTINFO_FILE" ] || return 1
+	awk -v t="$target" '$5 == t { found=1; exit 0 } END { exit !found }' "$MOUNTINFO_FILE" 2>/dev/null
 }
 
 # Parse saved LLDV parameters safely without sourcing shell code.

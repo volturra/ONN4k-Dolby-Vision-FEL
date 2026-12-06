@@ -50,7 +50,7 @@ public class MainActivity extends Activity {
     RadioGroup modeGroup, metaGroup;
     SeekBar nitsBar;
     TextView nitsValue, statusView, messageView;
-    CheckBox badgeBox, advancedBox, matchBox;
+    CheckBox badgeBox, advancedBox, matchBox, dvP7Box, vc1HwBox, pqPuristBox;
     LinearLayout advanced;
     Button applyButton, reportButton, stockButton;
     TextView stockWarning;
@@ -129,6 +129,22 @@ public class MainActivity extends Activity {
         advanced.setVisibility(View.GONE);
         advancedBox.setOnCheckedChangeListener((b, on) -> advanced.setVisibility(on ? View.VISIBLE : View.GONE));
         left.addView(advanced);
+
+        left.addView(header("Video formats & PQ (opt-in)"));
+        dvP7Box = new CheckBox(this);
+        dvP7Box.setText("Advertise Dolby Vision Profile 7 (MediaCodecList)");
+        dvP7Box.setTextSize(13);
+        left.addView(dvP7Box);
+
+        vc1HwBox = new CheckBox(this);
+        vc1HwBox.setText("Enable HW 1080p60 VC-1 decoder");
+        vc1HwBox.setTextSize(13);
+        left.addView(vc1HwBox);
+
+        pqPuristBox = new CheckBox(this);
+        pqPuristBox.setText("Purist PQ (disable AI-SR, AI-PQ, and DNLP)");
+        pqPuristBox.setTextSize(13);
+        left.addView(pqPuristBox);
 
         applyButton = new Button(this);
         applyButton.setText("Apply");
@@ -228,7 +244,11 @@ public class MainActivity extends Activity {
         pendingReq = System.currentTimeMillis();
         String req = "MODE=" + MODES[mode] + "\nNITS=" + NITS[nitsBar.getProgress()] + "\nMETA=" + META[meta]
             + "\nBADGE=" + (badgeBox.isChecked() ? 1 : 0)
-            + "\nWHEN=" + (matchBox.isChecked() ? "content" : "always") + "\nREQ=" + pendingReq + "\n";
+            + "\nWHEN=" + (matchBox.isChecked() ? "content" : "always")
+            + "\nDV_P7=" + (dvP7Box.isChecked() ? 1 : 0)
+            + "\nVC1_HW=" + (vc1HwBox.isChecked() ? 1 : 0)
+            + "\nPQ_PURIST=" + (pqPuristBox.isChecked() ? 1 : 0)
+            + "\nREQ=" + pendingReq + "\n";
         try {
             File tmp = new File(getFilesDir(), "request.tmp");
             try (FileOutputStream out = new FileOutputStream(tmp)) { out.write(req.getBytes(StandardCharsets.UTF_8)); }
@@ -316,6 +336,9 @@ public class MainActivity extends Activity {
             nitsValue.setText(NITS[nitsBar.getProgress()] + " nits");
             badgeBox.setChecked(!"0".equals(s.get("BADGE")));
             matchBox.setChecked("content".equals(s.get("WHEN")));
+            dvP7Box.setChecked("1".equals(s.get("DV_P7")));
+            vc1HwBox.setChecked("1".equals(s.get("VC1_HW")));
+            pqPuristBox.setChecked("1".equals(s.get("PQ_PURIST")));
             updateEnabled();
             messageView.setText("");
         }
@@ -346,6 +369,7 @@ public class MainActivity extends Activity {
         {"hdmi", "HDMI", "current mode and colour format"},
         {"hdr", "Signal", "HDR format the TV receives"},
         {"dv", "DV Engine", "status of DV engine"},
+        {"video_pq", "Video / PQ", "opt-in codecs and picture bypass"},
         {"stock_dv", "Stock DV", "Android's own Dolby Vision setting"},
         {"firmware", "Firmware", "box firmware build"},
     };
@@ -364,6 +388,9 @@ public class MainActivity extends Activity {
         set("hdmi", s.get("output") + ", " + s.get("link"));
         set("hdr", s.get("hdr"));
         set("dv", s.get("dv"));
+        set("video_pq", "DV7:" + ("1".equals(s.get("dv_p7_active")) ? "on" : "off")
+            + "  VC1:" + ("1".equals(s.get("vc1_hw_active")) ? "on" : "off")
+            + "  PQ:" + ("1".equals(s.get("pq_purist_active")) ? "purist" : "stock"));
         String sdv = s.get("stock_dv");
         set("stock_dv", "0".equals(sdv) ? "off" : "1".equals(sdv) || "unset".equals(sdv) ? "on" : sdv);
         boolean stockOff = "0".equals(sdv) || "mixed".equals(sdv);

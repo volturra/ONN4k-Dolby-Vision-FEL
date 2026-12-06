@@ -31,6 +31,11 @@ DEFAULT_MODULES_FILE=/proc/modules
 DEFAULT_BOOT_ID_FILE=/proc/sys/kernel/random/boot_id
 DEFAULT_ENV_BLOCK=/dev/block/by-name/env
 DEFAULT_DROIDLOGIC_JAR=/vendor/framework/droidlogic.software.core.jar
+DEFAULT_VENDOR_LIB_DIR=/vendor/lib
+DEFAULT_C2_VDEC_SO=libcodec2_aml_video_decoder.so
+DEFAULT_C2_STORE_SO=libvendor_c2componentstore.so
+DEFAULT_MOUNTINFO_FILE=/proc/1/mountinfo
+DEFAULT_AISR_PROP=persist.vendor.sys.aisr
 
 REQUIRED_KERNEL_SYMBOLS="
 READ_VPP_DV_REG

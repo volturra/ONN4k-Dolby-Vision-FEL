@@ -269,7 +269,7 @@ run_postflash() {
     fail "failed reading dvfel module parameters"
   fi
 
-  if adb_shell "getprop debug.sf.early_gl_phase_offset_ns; getprop vendor.media.c2.vdec.margin; getprop debug.dvfp.sc2_buffers"; then
+  if adb_root_shell "getprop debug.sf.early_gl_phase_offset_ns; getprop vendor.media.c2.vdec.margin; getprop debug.dvfp.sc2_buffers"; then
     local sf_off margin sc2
     sf_off=$(printf '%s\n' "$ADB_OUT" | sed -n '1p')
     margin=$(printf '%s\n' "$ADB_OUT" | sed -n '2p')

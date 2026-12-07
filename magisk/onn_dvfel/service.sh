@@ -99,8 +99,15 @@ chcon u:object_r:dvfel_sysfs:s0 "$DVFEL_VERSION_FILE" 2>/dev/null || log "warn: 
 # Remember the stock engine state so the home screen goes back to exactly that.
 cat "$P/dolby_vision_enable" > "$DATA/enable_boot" 2>/dev/null || true
 # The badge needs to draw over other apps or post a toast.
-pm grant "$APP" android.permission.POST_NOTIFICATIONS >> "$LOG" 2>&1 || true
-appops set "$APP" SYSTEM_ALERT_WINDOW allow >> "$LOG" 2>&1 || true
+_perm_try=0
+while [ "$_perm_try" -lt 5 ]; do
+  pm grant "$APP" android.permission.POST_NOTIFICATIONS >> "$LOG" 2>&1 || true
+  if appops set "$APP" SYSTEM_ALERT_WINDOW allow >> "$LOG" 2>&1; then
+    break
+  fi
+  _perm_try=$((_perm_try + 1))
+  [ "$_BOOT_POLL" = "0" ] || sleep "$_BOOT_POLL"
+done
 log "badge permissions: $(appops get "$APP" SYSTEM_ALERT_WINDOW 2>&1) notifications=$(dumpsys package "$APP" 2>/dev/null | grep -c 'POST_NOTIFICATIONS: granted=true' || true)"
 
 sh "$MODDIR/dvfelctl" apply >> "$LOG" 2>&1 || log "warn: initial dvfelctl apply failed"

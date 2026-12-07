@@ -161,8 +161,9 @@ run_in_env() {
 # 1. Static checks
 assert_grep 'android:name=".BadgeReceiver" android:exported="false"' \
   "$REPO/player/settings-app/AndroidManifest.xml" "BadgeReceiver is not exported"
+assert_no_file "$MOD_SRC/sepolicy.rule" "no static top-level sepolicy.rule (avoids early-boot stall)"
 assert_grep '^allow untrusted_app_all dvfel_device chr_file' \
-  "$MOD_SRC/sepolicy.rule" "sepolicy.rule grants untrusted_app_all dvfel_device"
+  "$MOD_SRC/common/sepolicy.live.rule" "sepolicy.live.rule grants untrusted_app_all dvfel_device"
 
 # 2. customize.sh tests (Magisk & KernelSU, supported & unsupported, panic_guard_reset)
 E1=$(make_env customize_ok)
@@ -211,7 +212,7 @@ run_in_env "$E2" sh "$E2/mod/service.sh"
 assert_file "$E2/data/dvfel-good.ko" "service.sh persists good ko in DATA"
 assert_no_file "$E2/data/insmod.pending" "service.sh clears insmod.pending on clean load"
 assert_eq "$(cat "$E2/data/panic_count")" "0" "service.sh resets panic_count to 0 on clean load"
-assert_grep 'sepolicy --live --apply' "$E2/calls.log" "service.sh applies sepolicy live fallback if chcon fails"
+assert_grep 'sepolicy --live --apply' "$E2/calls.log" "service.sh applies common/sepolicy.live.rule live"
 
 # 4. service.sh panic recovery (1st panic falls back to dvfel-good.ko, 2nd panic locks out)
 E3=$(make_env service_panic)

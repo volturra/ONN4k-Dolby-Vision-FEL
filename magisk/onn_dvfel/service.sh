@@ -91,13 +91,10 @@ fi
 printf '1\n' > "$M/wait_el" 2>/dev/null || true
 printf '200\n' > "$M/seek_wait_ms" 2>/dev/null || true
 
+apply_sepolicy_live "$MODDIR/common/sepolicy.live.rule" >> "$LOG" 2>&1 || log "warn: apply_sepolicy_live failed"
 chmod 666 "$DEV_DVFEL"
-if ! chcon u:object_r:dvfel_device:s0 "$DEV_DVFEL" 2>/dev/null ||
-   ! chcon u:object_r:dvfel_sysfs:s0 "$DVFEL_VERSION_FILE" 2>/dev/null; then
-  apply_sepolicy_live "$MODDIR/sepolicy.rule" >> "$LOG" 2>&1 || true
-  chcon u:object_r:dvfel_device:s0 "$DEV_DVFEL" 2>/dev/null || log "warn: chcon $DEV_DVFEL failed"
-  chcon u:object_r:dvfel_sysfs:s0 "$DVFEL_VERSION_FILE" 2>/dev/null || log "warn: chcon $DVFEL_VERSION_FILE failed"
-fi
+chcon u:object_r:dvfel_device:s0 "$DEV_DVFEL" 2>/dev/null || log "warn: chcon $DEV_DVFEL failed"
+chcon u:object_r:dvfel_sysfs:s0 "$DVFEL_VERSION_FILE" 2>/dev/null || log "warn: chcon $DVFEL_VERSION_FILE failed"
 
 # Remember the stock engine state so the home screen goes back to exactly that.
 cat "$P/dolby_vision_enable" > "$DATA/enable_boot" 2>/dev/null || true

@@ -48,7 +48,7 @@ _is_trusted_magisk_dir() {
 
 _detect_magisk_tmp() {
 	local cand="" mbin path_magisk=""
-	for mbin in /debug_ramdisk/magisk /sbin/magisk /system/bin/magisk; do
+	for mbin in /debug_ramdisk/magisk /sbin/magisk /system/bin/magisk /system_ext/bin/magisk; do
 		if [ -f "$mbin" ] && [ -x "$mbin" ]; then
 			cand=$("$mbin" --path 2>/dev/null || true)
 			if _is_trusted_magisk_dir "$cand"; then
@@ -92,7 +92,7 @@ if [ "$_ONN_IS_NONROOT" = "1" ] && [ "${ONN_DVFEL_TEST_MODE:-0}" = "1" ]; then
 else
 	_MAGISK_TMP=$(_detect_magisk_tmp || true)
 	if [ "$_ONN_INSTALLER_MODE_SAVED" != "1" ]; then
-		PATH="${_MAGISK_TMP:+$_MAGISK_TMP:}/system/bin:/vendor/bin:/sbin:/debug_ramdisk:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk"
+		PATH="${_MAGISK_TMP:+$_MAGISK_TMP:}/system/bin:/system_ext/bin:/vendor/bin:/sbin:/debug_ramdisk:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk"
 		export PATH
 		umask 022
 	fi
@@ -171,7 +171,7 @@ detect_manager() {
 }
 
 apply_sepolicy_live() {
-	local rule="${1:-$_COMPAT_BASE/sepolicy.rule}" tool=""
+	local rule="${1:-$_COMPAT_BASE/common/sepolicy.live.rule}" tool=""
 	[ -f "$rule" ] || return 1
 	if [ "$_ONN_TEST_MODE" = "1" ] && [ -n "${SEPOLICY_TOOL:-}" ] && [ -x "${SEPOLICY_TOOL:-}" ]; then
 		"$SEPOLICY_TOOL" --live --apply "$rule"

@@ -35,6 +35,7 @@ DEFAULT_VENDOR_LIB_DIR=/vendor/lib
 DEFAULT_C2_VDEC_SO=libcodec2_aml_video_decoder.so
 DEFAULT_C2_STORE_SO=libvendor_c2componentstore.so
 DEFAULT_MOUNTINFO_FILE=/proc/1/mountinfo
+DEFAULT_KALLSYMS_FILE=/proc/kallsyms
 DEFAULT_AISR_PROP=persist.vendor.sys.aisr
 
 REQUIRED_KERNEL_SYMBOLS="
@@ -74,6 +75,4 @@ vsync_isr
 hdmitx_format_para_init
 hdmi_vend_infoframe_rawset
 commit_reg
-hdmitx_set_drm_pkt.17779c1af08c73f32d908178815cddfb
-hdmitx_set_vsif_pkt.17779c1af08c73f32d908178815cddfb
 "

@@ -9,9 +9,12 @@
  */
 #include <linux/utsname.h>
 #include <linux/kallsyms.h>
+#include <linux/slab.h>
+#include <linux/mm.h>
 struct code_guard { const char *name; unsigned long addr; size_t size; u64 hash; };
 #include <linux/amlogic/media/vout/vinfo.h>
 #include "live_guards.h"
+#include "dyn_resolve.h"
 
 /*
  * Data addresses (vd_layer, amdv_mask, dolby_vision_flags, enable_fel, ...) are
@@ -128,6 +131,11 @@ static unsigned long fw_vd_layer, fw_enable_fel, fw_el_flags, fw_new_el_flags, f
 #define AMDV_MASK_ADDR   fw_amdv_mask  /* amdv_mask */
 #define DV_FLAGS_ADDR    fw_dv_flags   /* dolby_vision_flags */
 
+static inline u32 read_dv_flags(void)
+{
+ return DV_FLAGS_ADDR ? READ_ONCE(*(u32 *)DV_FLAGS_ADDR) : 0;
+}
+
 static bool fix_session, saved_enable_fel;
 static u32 (*read_dv_reg_fn)(u32);
 static int (*write_dv_bits_fn)(u32,u32,u32,u32);
@@ -171,10 +179,14 @@ static unsigned long fixed_receiver, fixed_peek, fixed_canvas, fixed_register;
 static bool residual_bypass = true;
 module_param(residual_bypass,bool,0444);
 MODULE_PARM_DESC(residual_bypass,"Let the stock Dolby library accept FEL residual data during a paired FEL session");
+static bool dynamic_resolve = true;
+module_param(dynamic_resolve,bool,0444);
+MODULE_PARM_DESC(dynamic_resolve,"Dynamically resolve firmware/LTO offsets from kernel memory when no static profile matches");
 static struct module *stock_dovi_owner;
 static struct kprobe residual_probe;
 static bool residual_probe_active;
 static unsigned long residual_checks_bypassed;
+static u8 residual_reg = 8;
 static bool residual_unpaired = true;
 module_param(residual_unpaired,bool,0644);
 MODULE_PARM_DESC(residual_unpaired,"Allow the same residual check bypass during BL fallback within the FEL test session");
@@ -184,10 +196,11 @@ static int residual_pre(struct kprobe *p, struct pt_regs *r)
 {
  /* Emulate falling through this CBZ only. Do NOT rewrite RPU metadata,
   * coefficients, the file, or any other instruction/validation result. */
- if(READ_ONCE(fix_session) && READ_ONCE(g.active) &&
-    (READ_ONCE(*(u8 *)EL_FLAGS_ADDR) || residual_unpaired) && !(u32)r->regs[8]){
+ u8 reg = READ_ONCE(residual_reg);
+ if(READ_ONCE(fix_session) && READ_ONCE(g.active) && reg < 31 &&
+    (READ_ONCE(*(u8 *)EL_FLAGS_ADDR) || residual_unpaired) && !(u32)r->regs[reg]){
   if (!READ_ONCE(*(u8 *)EL_FLAGS_ADDR)) residual_unpaired_hits++;
-  r->regs[8]=1;
+  r->regs[reg]=1;
   residual_checks_bypassed++;
  }
  return 0;
@@ -196,13 +209,15 @@ static int residual_pre(struct kprobe *p, struct pt_regs *r)
 /*
  * commit_reg in the stock Dolby library rejects FEL residual data with -2, which
  * leaves the DV cores unconfigured and the output flat green. The probe sits on
- * the cbz that takes that error path. It is checked instruction by instruction,
- * and an unknown library refuses to load rather than producing a broken picture.
+ * the cbz that takes that error path. Dynamically scans commit_reg via
+ * dyn_find_dovi_residual() when dynamic_resolve is set, failing closed if not unique.
  */
 #define DOVI_COMMIT_REG "dovi_s7d_5_15_stb26:commit_reg"
 #define DOVI_RESIDUAL_OFF 0xa6c
 #define DOVI_ERROR_OFF 0x14f0
 static unsigned long lookup_name(const char *name);
+static u32 *dyn_read_func_insns(unsigned long fn_va, size_t max_bytes, size_t *out_n);
+
 static int residual_init(void)
 {
  static const u32 expected[]={0x9ba65308,0xf9402508,0x39527508,0x34005428,0x52800029};
@@ -212,18 +227,36 @@ static int residual_init(void)
  if(!residual_bypass)return 0;
  addr=lookup_name(DOVI_COMMIT_REG);
  if(!addr){pr_err("dvfel: stock Dolby commit_reg not found\n");return -ENODEV;}
- if(copy_from_kernel_nofault(actual,(void *)(addr+DOVI_RESIDUAL_OFF-12),sizeof(actual)) ||
-    copy_from_kernel_nofault(error,(void *)(addr+DOVI_ERROR_OFF),sizeof(error)) ||
-    memcmp(actual,expected,sizeof(actual)) || memcmp(error,expected_error,sizeof(error))){
-  pr_err("dvfel: stock Dolby residual check does not match this library\n");
-  return -EINVAL;
+ if(READ_ONCE(dynamic_resolve)){
+  struct dyn_residual_site rsite={0};
+  size_t n_insns=0;
+  u32 *insns=dyn_read_func_insns(addr,0x6000,&n_insns);
+  if(!insns){pr_err("dvfel: failed reading commit_reg instructions\n");return -ENOMEM;}
+  ret=dyn_find_dovi_residual(insns,n_insns,(uint64_t)addr,&rsite);
+  kvfree(insns);
+  if(ret||rsite.reg>=31){
+   pr_err("dvfel: dynamic residual site resolution failed (%d)\n",ret);
+   return -EINVAL;
+  }
+  residual_reg=rsite.reg;
+  residual_probe.addr=(kprobe_opcode_t *)(addr+rsite.cbz_off);
+  pr_info("dvfel: resolved commit_reg residual check at +0x%x (err=+0x%x reg=w%u)\n",
+          rsite.cbz_off,rsite.err_off,rsite.reg);
+ }else{
+  if(copy_from_kernel_nofault(actual,(void *)(addr+DOVI_RESIDUAL_OFF-12),sizeof(actual)) ||
+     copy_from_kernel_nofault(error,(void *)(addr+DOVI_ERROR_OFF),sizeof(error)) ||
+     memcmp(actual,expected,sizeof(actual)) || memcmp(error,expected_error,sizeof(error))){
+   pr_err("dvfel: stock Dolby residual check does not match this library\n");
+   return -EINVAL;
+  }
+  residual_reg=8;
+  residual_probe.addr=(kprobe_opcode_t *)(addr+DOVI_RESIDUAL_OFF);
+  pr_info("dvfel: verified stock Dolby residual check (static)\n");
  }
- residual_probe.addr=(kprobe_opcode_t *)(addr+DOVI_RESIDUAL_OFF);
  residual_probe.pre_handler=residual_pre;
  ret=register_kprobe(&residual_probe);
  if(ret){pr_err("dvfel: residual probe failed %d\n",ret);return ret;}
  residual_probe_active=true;
- pr_info("dvfel: verified stock Dolby residual check\n");
  return 0;
 }
 
@@ -265,13 +298,27 @@ static unsigned long *cur_dispbuf2_p;
 static unsigned long stale_el_cleared;
 static void cur_dispbuf2_resolve(void)
 {
- unsigned long tf=lookup_name("dv_toggle_frame");u32 ia=0,is=0;
+ unsigned long tf=lookup_name("dv_toggle_frame");
  cur_dispbuf2_p=NULL;
- if(tf&&!copy_from_kernel_nofault(&ia,(void *)(tf+0x5c),4)&&!copy_from_kernel_nofault(&is,(void *)(tf+0x60),4)&&
-    (ia&0x9f00001f)==0x90000008&&(is&0xffc003ff)==0xf9000100){
-  long imm=(long)((((ia>>5)&0x7ffff)<<2)|((ia>>29)&3));
-  if(imm&0x100000)imm|=~0x1fffffL;
-  cur_dispbuf2_p=(unsigned long *)(((tf+0x5c)&~0xfffUL)+((unsigned long)imm<<12)+(((is>>10)&0xfff)<<3));
+ if(tf && READ_ONCE(dynamic_resolve)){
+  size_t n_insns=0;
+  u32 *insns=dyn_read_func_insns(tf,0x400,&n_insns);
+  if(insns){
+   uint64_t resolved=0;
+   if(dyn_find_cur_dispbuf2(insns,n_insns,(uint64_t)tf,&resolved)==0)
+    cur_dispbuf2_p=(unsigned long *)(uintptr_t)resolved;
+   kvfree(insns);
+  }
+ }
+ if(!cur_dispbuf2_p && tf){
+  u32 ia=0,is=0;
+  uint64_t addr=0;
+  uint8_t rd=0;
+  unsigned int kind=0;
+  if(!copy_from_kernel_nofault(&ia,(void *)(tf+0x5c),4)&&!copy_from_kernel_nofault(&is,(void *)(tf+0x60),4)&&
+     dyn_decode_adrp_pair(ia,is,(uint64_t)(tf+0x5c),&addr,&rd,&kind)==0&&
+     kind==DYN_LO_STR64&&rd==0)
+   cur_dispbuf2_p=(unsigned long *)(uintptr_t)addr;
  }
  if(!cur_dispbuf2_p)pr_warn("dvfel: dv_toggle_frame layout not recognised, green-after-FEL guard off\n");
 }
@@ -330,7 +377,7 @@ static bool path_changed;
 static bool fel_el_enabled(void)
 {
  return READ_ONCE(*(u8 *)EL_FLAGS_ADDR) && (READ_ONCE(*(u32 *)AMDV_MASK_ADDR)&1) &&
-        !(READ_ONCE(*(u32 *)DV_FLAGS_ADDR)&0x100);
+        !(read_dv_flags()&0x100);
 }
 
 static u8 reg_trace_fn(unsigned long lr)
@@ -428,7 +475,7 @@ static int regs_show(struct seq_file *m,void *v)
  seq_printf(m,"cur_el_flag=%u new_el_flag=%u el_half=%u enable_fel=%u amdv_mask=%x dv_flags=%x session=%d\n",
             READ_ONCE(*(u8 *)fw_el_flags),READ_ONCE(*(u8 *)EL_FLAGS_ADDR),READ_ONCE(*(u8 *)(EL_FLAGS_ADDR+1)),
             READ_ONCE(*(u8 *)FEL_ENABLE_ADDR),READ_ONCE(*(u32 *)AMDV_MASK_ADDR),
-            READ_ONCE(*(u32 *)DV_FLAGS_ADDR),READ_ONCE(fix_session));
+            read_dv_flags(),READ_ONCE(fix_session));
  for(i=0;i<ARRAY_SIZE(live);i++)seq_printf(m,"live %08x = %08x\n",live[i],read_dv_reg(live[i]));
  seq_printf(m,"composer writes in=%lu out=%lu out_lr=%pS out_val=%x\n",comp_w_in,comp_w_out,(void *)comp_w_out_lr,comp_w_out_val);
  seq_printf(m,"composer live1=%lu live0=%lu events=%d assumed=%lu\n",comp_live1,comp_live0,comp_ev_n,comp_assumed);
@@ -491,7 +538,7 @@ static int reg_pre(struct kprobe *p, struct pt_regs *r)
  half=READ_ONCE(*(u8 *)(EL_FLAGS_ADDR+1));
  enabled=READ_ONCE(*(u8 *)EL_FLAGS_ADDR) &&
          (READ_ONCE(*(u32 *)AMDV_MASK_ADDR)&1) &&
-         !(READ_ONCE(*(u32 *)DV_FLAGS_ADDR)&0x100);
+         !(read_dv_flags()&0x100);
  if (coherent_bl_fallback && !enabled) {
   if (half && off==0xf3 && (reg&0xff000000)==0x01000000)
    fallback_geometry_clears++;
@@ -579,7 +626,7 @@ static int vd2_bits_pre(struct kprobe *p,struct pt_regs *r)
     r->regs[0]==0x1a84 && r->regs[2]==4 && r->regs[3]==1 &&
     READ_ONCE(*(u8 *)EL_FLAGS_ADDR) &&
     (READ_ONCE(*(u32 *)AMDV_MASK_ADDR)&1) &&
-    !(READ_ONCE(*(u32 *)DV_FLAGS_ADDR)&0x100) && prepare_el_route()){
+    !(read_dv_flags()&0x100) && prepare_el_route()){
   r->regs[1]=0;vd2_changed=true;vd2_route_writes++;
  }
  return 0;
@@ -624,7 +671,7 @@ static int el_enable_pre(struct kprobe *p, struct pt_regs *r)
  paired=g.active && g.bl_found && g.bl_vf==(struct vframe_s *)r->regs[20];
  spin_unlock_irqrestore(&g.lock,flags);
  ee_total++;if(paired)ee_paired++;
- if((u32)r->regs[fw->el_reg]){ee_el++;if(paired)ee_paired_el++;}
+ if(fw->el_reg < 31 && (u32)r->regs[fw->el_reg]){ee_el++;if(paired)ee_paired_el++;}
  if(paired)r->regs[8]=1;
  return 0;
 }
@@ -692,6 +739,12 @@ MODULE_PARM_DESC(reg_probe,"TEST: VSYNC_WR_DV_REG hook on (Y) or off (N, breaks 
  * programs the low-latency output. Off unless lldv_hdr10 is set.
  */
 #define HDMITX21_SUFFIX ".17779c1af08c73f32d908178815cddfb"
+static char *drm_pkt_sym = "hdmitx_set_drm_pkt" HDMITX21_SUFFIX;
+static char *vsif_pkt_sym = "hdmitx_set_vsif_pkt" HDMITX21_SUFFIX;
+module_param(drm_pkt_sym, charp, 0444);
+MODULE_PARM_DESC(drm_pkt_sym, "Optional LTO symbol name for hdmitx_set_drm_pkt");
+module_param(vsif_pkt_sym, charp, 0444);
+MODULE_PARM_DESC(vsif_pkt_sym, "Optional LTO symbol name for hdmitx_set_vsif_pkt");
 static void (*lldv_drm_fn)(struct master_display_info_s *data);
 static void (*lldv_vend_fn)(u8 *hb,u8 *pb);
 static struct kretprobe lldv_probe;
@@ -773,10 +826,13 @@ static bool lldv_format_probe_active;
 static int lldv_init(void)
 {
  int ret;
- lldv_drm_fn=(void *)lookup_name("hdmitx_set_drm_pkt" HDMITX21_SUFFIX);
+ if(!drm_pkt_sym||!*drm_pkt_sym||!vsif_pkt_sym||!*vsif_pkt_sym){
+  pr_err("dvfel: invalid empty hdmitx LTO symbol parameter\n");return -EINVAL;
+ }
+ lldv_drm_fn=(void *)lookup_name(drm_pkt_sym);
  lldv_vend_fn=(void *)lookup_name("hdmi_vend_infoframe_rawset");
- if(!lldv_drm_fn||!lldv_vend_fn){pr_err("dvfel: HDMI packet functions not found\n");return -ENODEV;}
- lldv_probe.kp.symbol_name="hdmitx_set_vsif_pkt" HDMITX21_SUFFIX;
+ if(!lldv_drm_fn||!lldv_vend_fn){pr_err("dvfel: HDMI packet functions not found (%s)\n",drm_pkt_sym);return -ENODEV;}
+ lldv_probe.kp.symbol_name=vsif_pkt_sym;
  lldv_probe.entry_handler=lldv_entry;lldv_probe.handler=lldv_ret;
  lldv_probe.data_size=2*sizeof(u32);lldv_probe.maxactive=8;
  ret=register_kretprobe(&lldv_probe);
@@ -863,27 +919,66 @@ static bool fw_sites_match(const struct fw_profile *p)
  return true;
 }
 
+/* Extract kernel kallsyms symbol size from sprint_symbol("sym+0x0/0xSIZE [mod]"). */
+static size_t dyn_lookup_sym_size(unsigned long sym_va, size_t max_bytes)
+{
+ char desc[KSYM_SYMBOL_LEN];
+ char *plus, *slash, *end;
+ unsigned long sz = 0;
+ sprint_symbol(desc, sym_va);
+ desc[KSYM_SYMBOL_LEN - 1] = '\0';
+ plus = strchr(desc, '+');
+ slash = plus ? strchr(plus, '/') : NULL;
+ if (slash) {
+  slash++;
+  for (end = slash; *end && *end != ' ' && *end != '\t'; end++)
+   ;
+  *end = '\0';
+  if (kstrtoul(slash, 16, &sz) == 0 && sz >= 4 && sz <= max_bytes)
+   return (size_t)sz;
+ }
+ return max_bytes;
+}
+
+static u32 *dyn_read_func_insns(unsigned long fn_va, size_t max_bytes, size_t *out_n)
+{
+ size_t bytes = dyn_lookup_sym_size(fn_va, max_bytes);
+ size_t n = bytes / 4, i;
+ u32 *buf;
+ if (!fn_va || (fn_va & 3UL) || n == 0)
+  return NULL;
+ buf = kvmalloc_array(n, sizeof(u32), GFP_KERNEL);
+ if (!buf)
+  return NULL;
+ for (i = 0; i < n; i++) {
+  if (copy_from_kernel_nofault(&buf[i], (void *)(fn_va + i * 4), sizeof(u32)))
+   break;
+ }
+ if (i == 0) {
+  kvfree(buf);
+  return NULL;
+ }
+ *out_n = i;
+ return buf;
+}
+
 /* Returns the address an adrp + add/ldrb/ldr pair refers to, 0 if it is not one. */
 static unsigned long fw_decode(const struct fw_ref *r)
 {
- unsigned long sym=lookup_name(r->sym),pc,page;
- unsigned int off;
- u32 hi,lo;
+ unsigned long sym=lookup_name(r->sym),pc;
+ u32 hi=0,lo=0;
+ uint64_t addr=0;
+ uint8_t rd=0;
  if(!sym)return 0;
  pc=sym+r->adrp;
  if(copy_from_kernel_nofault(&hi,(void *)pc,4)||
     copy_from_kernel_nofault(&lo,(void *)(sym+r->lo),4))return 0;
- if((hi&0x9f000000)!=0x90000000||(hi&0x1f)!=((lo>>5)&0x1f))return 0;
- page=(pc&~0xfffUL)+
-      (unsigned long)(sign_extend64(((hi>>29)&3)|(((hi>>5)&0x7ffff)<<2),20)*4096);
- off=(lo>>10)&0xfff;
- switch(lo&0xffc00000){
- case 0x91000000:case 0x39400000:break;  /* add, ldrb */
- case 0xb9400000:off<<=2;break;          /* ldr w */
- default:return 0;
- }
- return page+off;
+ if(dyn_decode_adrp_pair(hi,lo,(uint64_t)pc,&addr,&rd,NULL)!=0)return 0;
+ return (unsigned long)addr;
 }
+
+static struct fw_profile dyn_profile;
+static bool fw_is_dynamic;
 
 static int fw_resolve_data(void)
 {
@@ -900,11 +995,187 @@ static int fw_resolve_data(void)
  return 0;
 }
 
+static int fw_resolve_dyn_global(unsigned long fn_va, size_t max_bytes,
+                                 unsigned int kind_mask, unsigned long *out_addr)
+{
+ size_t n = 0;
+ u32 *insns = dyn_read_func_insns(fn_va, max_bytes, &n);
+ uint64_t addr = 0;
+ int ret;
+ if (!insns)
+  return -ENOMEM;
+ ret = dyn_find_unique_adrp_data(insns, n, (uint64_t)fn_va, kind_mask, &addr);
+ kvfree(insns);
+ if (ret != 0 || addr == 0)
+  return -ENODEV;
+ *out_addr = (unsigned long)addr;
+ return 0;
+}
+
+static int fw_select_dynamic(unsigned long read_reg_va)
+{
+ unsigned long swap_fn, canvas_fn, dual_fn, elinfo_fn, graph_fn;
+ unsigned long recv_fn, toggle_fn, meta2_fn, apply_fn, c1a_fn, c1b_fn;
+ unsigned long wbits_va, wbits_now_va;
+ uint32_t lr_off = 0, recv_offs[2] = {0, 0}, peek_off = 0, el_en_off = 0, meta_off = 0;
+ u32 *insns = NULL;
+ size_t n = 0, c1b_sz;
+ int ret = -ENODEV;
+
+ memset(&dyn_profile, 0, sizeof(dyn_profile));
+ dyn_profile.name = "dynamic ARM64 pattern profile";
+ dyn_profile.release = init_uts_ns.name.release;
+ dyn_profile.vd_stride = 0x1040;
+ dyn_profile.vf_dual_off = 0x6d4;
+ dyn_profile.src_fmt_off = 0x6c0;
+ dyn_profile.v4l_flag_off = 0x1158;
+ dyn_profile.vf_pts_off = 0x30;
+ dyn_profile.el_reg = 0xff;
+
+ wbits_va = lookup_name("VSYNC_WR_DV_REG_BITS");
+ wbits_now_va = lookup_name("WRITE_VPP_DV_REG_BITS");
+ swap_fn = lookup_name("dvel_swap_frame");
+ canvas_fn = lookup_name("set_layer_display_canvas");
+ dual_fn = lookup_name("is_dovi_dual_layer_frame");
+ elinfo_fn = lookup_name("tv_amdv_el_info");
+ graph_fn = lookup_name("is_amdv_graphic_on");
+ recv_fn = lookup_name("dvel_receiver_event_fun");
+ toggle_fn = lookup_name("dv_toggle_frame");
+ meta2_fn = lookup_name("amdv_parse_metadata_v2_stb");
+ apply_fn = lookup_name("apply_stb_core_settings");
+ c1a_fn = lookup_name("dv_core1a_set");
+ c1b_fn = lookup_name("dv_core1b_set");
+ if (!wbits_va || !wbits_now_va || !swap_fn || !canvas_fn || !dual_fn ||
+     !elinfo_fn || !graph_fn || !recv_fn || !toggle_fn || !meta2_fn ||
+     !apply_fn || !c1a_fn || !c1b_fn) {
+  pr_err("dvfel: dynamic profile missing required kernel symbols\n");
+  return -ENODEV;
+ }
+
+ fw_text = read_reg_va;
+ if (wbits_va < fw_text)
+  fw_text = wbits_va;
+ if (wbits_now_va < fw_text)
+  fw_text = wbits_now_va;
+ if (apply_fn < fw_text)
+  fw_text = apply_fn;
+ if (c1a_fn < fw_text)
+  fw_text = c1a_fn;
+ if (c1b_fn < fw_text)
+  fw_text = c1b_fn;
+ if (swap_fn < fw_text)
+  fw_text = swap_fn;
+
+ dyn_profile.read_reg = read_reg_va - fw_text;
+ dyn_profile.write_bits = wbits_va - fw_text;
+ dyn_profile.write_bits_now = wbits_now_va - fw_text;
+ dyn_profile.apply_core = apply_fn - fw_text;
+ dyn_profile.core1a = c1a_fn - fw_text;
+ dyn_profile.core1b = c1b_fn - fw_text;
+ c1b_sz = dyn_lookup_sym_size(c1b_fn, 0x2000);
+ {
+  unsigned long c1b_end = c1b_fn + c1b_sz;
+  bool regsites_ok = (c1b_end > apply_fn) && ((c1b_end - apply_fn) <= 0x20000UL);
+  if (regsites_ok) {
+   unsigned long p;
+   u32 probe = 0;
+   for (p = apply_fn; p < c1b_end; p += 4) {
+    if (copy_from_kernel_nofault(&probe, (void *)p, sizeof(probe))) {
+     regsites_ok = false;
+     break;
+    }
+   }
+  }
+  if (!regsites_ok) {
+   pr_err("dvfel: apply_stb_core_settings..dv_core1b_set range invalid/unreadable (0x%lx..0x%lx), refusing to load\n",
+          apply_fn, c1b_end);
+   return -ENODEV;
+  }
+  dyn_profile.core1b_end = c1b_end - fw_text;
+ }
+
+ /* dvel_swap_frame -> canvas_lr + fw_vd_layer */
+ insns = dyn_read_func_insns(swap_fn, 0x1000, &n);
+ if (!insns)
+  return -ENOMEM;
+ if (dyn_find_bl_return(insns, n, (uint64_t)swap_fn, (uint64_t)canvas_fn, &lr_off) != 0) {
+  kvfree(insns);
+  pr_err("dvfel: dynamic resolve failed for canvas_lr\n");
+  return -ENODEV;
+ }
+ {
+  uint64_t vdl = 0;
+  if (dyn_find_unique_adrp_data(insns, n, (uint64_t)swap_fn, DYN_LO_ADD, &vdl) != 0 || !vdl) {
+   kvfree(insns);
+   pr_err("dvfel: dynamic resolve failed for vd_layer\n");
+   return -ENODEV;
+  }
+  fw_vd_layer = (unsigned long)vdl;
+ }
+ kvfree(insns);
+ dyn_profile.canvas_lr = (swap_fn + lr_off) - fw_text;
+
+ /* Unique global data pointers */
+ if (fw_resolve_dyn_global(dual_fn, 0x400, DYN_LO_ADD | DYN_LO_LDRB, &fw_enable_fel) != 0 ||
+     fw_resolve_dyn_global(elinfo_fn, 0x400, DYN_LO_ADD | DYN_LO_LDRB, &fw_new_el_flags) != 0 ||
+     fw_resolve_dyn_global(graph_fn, 0x400, DYN_LO_LDR32 | DYN_LO_ADD, &fw_amdv_mask) != 0) {
+  pr_err("dvfel: dynamic resolve failed for aml_media data pointers\n");
+  return -ENODEV;
+ }
+ fw_el_flags = fw_new_el_flags;
+ fw_dv_flags = lookup_name("dolby_vision_flags");
+
+ /* dvel_receiver_event_fun -> 2 cbnz w8 sites */
+ insns = dyn_read_func_insns(recv_fn, 0x800, &n);
+ if (!insns)
+  return -ENOMEM;
+ ret = dyn_find_cbnz_w8_sites(insns, n, (uint64_t)recv_fn, 2, recv_offs);
+ kvfree(insns);
+ if (ret != 0) {
+  pr_err("dvfel: dynamic resolve failed for dvel_receiver_event_fun sites\n");
+  return -ENODEV;
+ }
+ dyn_profile.recv_off[0] = recv_offs[0];
+ dyn_profile.recv_off[1] = recv_offs[1];
+
+ /* dv_toggle_frame -> 1 cbnz w8 site */
+ insns = dyn_read_func_insns(toggle_fn, 0x400, &n);
+ if (!insns)
+  return -ENOMEM;
+ ret = dyn_find_cbnz_w8_sites(insns, n, (uint64_t)toggle_fn, 1, &peek_off);
+ kvfree(insns);
+ if (ret != 0) {
+  pr_err("dvfel: dynamic resolve failed for dv_toggle_frame site\n");
+  return -ENODEV;
+ }
+ dyn_profile.peek_off = peek_off;
+
+ /* amdv_parse_metadata_v2_stb -> el_enable_off + meta_off */
+ insns = dyn_read_func_insns(meta2_fn, 0x6000, &n);
+ if (!insns)
+  return -ENOMEM;
+ ret = dyn_find_meta_v2_sites(insns, n, (uint64_t)meta2_fn, &el_en_off, &meta_off);
+ kvfree(insns);
+ if (ret != 0) {
+  pr_err("dvfel: dynamic resolve failed for amdv_parse_metadata_v2_stb sites\n");
+  return -ENODEV;
+ }
+ dyn_profile.el_enable_off = el_en_off;
+ dyn_profile.meta_off = meta_off;
+
+ fw = &dyn_profile;
+ fw_is_dynamic = true;
+ pr_info("dvfel: resolved dynamic firmware profile (%s): canvas=0x%lx el_en=0x%x meta=0x%x\n",
+         dyn_profile.release, dyn_profile.canvas_lr, el_en_off, meta_off);
+ return 0;
+}
+
 static int fw_select(void)
 {
  unsigned long anchor=lookup_name("READ_VPP_DV_REG");
  size_t i;
  if(!anchor)return -ENODEV;
+ fw_is_dynamic=false;
  for(i=0;i<ARRAY_SIZE(fw_profiles);i++){
   const struct fw_profile *p=&fw_profiles[i];
   if(strcmp(init_uts_ns.name.release,p->release)||!fw_sites_match(p))continue;
@@ -912,6 +1183,8 @@ static int fw_select(void)
   pr_info("dvfel: firmware profile: %s\n",p->name);
   return 0;
  }
+ if(READ_ONCE(dynamic_resolve))
+  return fw_select_dynamic(anchor);
  pr_err("dvfel: no profile for this firmware (%s), refusing to load\n",
         init_uts_ns.name.release);
  return -ENODEV;
@@ -933,17 +1206,19 @@ static int fixes_init(void)
     (unsigned long)write_dv_bits_now_fn!=FW_ADDR(write_bits_now) ||
     !write_dv_reg_fn)return -ENODEV;
 
- /* Guard hashes come from the unrelocated .ko and cannot match runtime bytes,
-  * so check each symbol's position relative to the text base instead. */
- for(i=0;i<fw->nguards;i++){
-  if(lookup_name(fw->guards[i].name)!=fw->guards[i].addr-fw->link_base+fw_text){
-   pr_err("dvfel: symbol address mismatch: %s\n",fw->guards[i].name);
-   return -EINVAL;
+ if(!fw_is_dynamic){
+  for(i=0;i<fw->nguards;i++){
+   if(lookup_name(fw->guards[i].name)!=fw->guards[i].addr-fw->link_base+fw_text){
+    pr_err("dvfel: symbol address mismatch: %s\n",fw->guards[i].name);
+    return -EINVAL;
+   }
   }
- }
- pr_info("dvfel: symbol addresses verified (code guard hashes skipped)\n");
+  pr_info("dvfel: symbol addresses verified (code guard hashes skipped)\n");
 
- ret=fw_resolve_data();if(ret)return ret;
+  ret=fw_resolve_data();if(ret)return ret;
+ }else{
+  pr_info("dvfel: dynamic profile active (resolved data pointers directly)\n");
+ }
 
  fix_probes[0].offset=fw->el_enable_off;
  fix_probes[1].offset=fw->meta_off;

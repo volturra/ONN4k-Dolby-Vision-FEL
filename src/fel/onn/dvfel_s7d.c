@@ -1083,8 +1083,37 @@ static long ioc_el_queue(struct file *f, void __user *arg)
 	r.fence_fd = fd;
 	dbg(2, "EL id %u crc %08x pts %lld queued (%u)\n", r.id, r.rpu_crc, r.pts_us, r.queued);
 	if (copy_to_user(arg, &r, sizeof(r))) {
+		bool reclaimed = false;
+		unsigned int qidx;
 		fput(sf->file);
 		put_unused_fd(fd);
+		spin_lock_irqsave(&g.lock, flags);
+		if (e->state == EL_QUEUED && e->id == r.id) {
+			for (qidx = 0; qidx < g.nq; qidx++) {
+				if (g.q[qidx] == e) {
+					if (qidx + 1 < g.nq)
+						memmove(&g.q[qidx], &g.q[qidx + 1],
+							(g.nq - 1 - qidx) * sizeof(e));
+					g.nq--;
+					break;
+				}
+			}
+			if (g.el_in)
+				g.el_in--;
+			e->state = EL_FREE;
+			e->db = NULL;
+			e->vf = NULL;
+			e->v4l_ref = NULL;
+			e->fence = NULL;
+			reclaimed = true;
+		}
+		spin_unlock_irqrestore(&g.lock, flags);
+		if (reclaimed) {
+			dma_fence_signal(fence);
+			dma_fence_put(fence);
+			el_vframe_put(db, v4l_ref);
+			dma_buf_put(db);
+		}
 		return -EFAULT;
 	}
 	fd_install(fd, sf->file);

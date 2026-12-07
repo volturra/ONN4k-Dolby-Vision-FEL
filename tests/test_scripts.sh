@@ -50,6 +50,16 @@ make_env() {
   printf 'true\n' > "$E/prop_aisr"
   printf 'boot-111\n' > "$E/proc/boot_id"
   : > "$E/proc/modules"
+  cat > "$E/proc/kallsyms" <<'EOF'
+ffffffc001900000 t hdmitx21_clear_packets.17779c1af08c73f32d908178815cddfb	[aml_media]
+ffffffc001900100 t hdmitx_set_drm_pkt.17779c1af08c73f32d908178815cddfb	[aml_media]
+ffffffc001900200 t hdmitx_set_vsif_pkt.17779c1af08c73f32d908178815cddfb	[aml_media]
+ffffffc001900250 t hdmitx_set_drm_pkt.17779c1af08c73f32d908178815cddfb.cfi_jt	[aml_media]
+ffffffc001900300 b hdmitx_set_drm_pkt.DRM_DB	[aml_media]
+ffffffc001901000 t frl_tx_pin_swap_set	[aml_media]
+ffffffc001901100 t hdmitx_set_drm_pkt.2ee689fe416b4f4bbab20c19ca97a461	[aml_media]
+ffffffc001901200 t hdmitx_set_vsif_pkt.2ee689fe416b4f4bbab20c19ca97a461	[aml_media]
+EOF
   printf '10 1 0:1 / /vendor rw - ext4 /dev/block/vendor rw\n' > "$E/proc/mountinfo"
   printf '123.45 67.89\n' > "$E/proc/uptime"
   printf '2160p60hz\n' > "$E/display_mode"
@@ -219,6 +229,7 @@ run_in_env() {
   ENV_BLOCK="$E/env_block" \
   VENDOR_LIB_DIR="$E/vendor_lib" \
   MOUNTINFO_FILE="$E/proc/mountinfo" \
+  KALLSYMS_FILE="$E/proc/kallsyms" \
   SEPOLICY_TOOL="$E/bin/sepolicy_tool" \
   ONN_BOOT_POLL_SLEEP=0 \
   ONN_BOOT_SETTLE_SLEEP=0 \
@@ -534,6 +545,66 @@ run_in_env "$E8" sh "$E8/mod/uninstall.sh"
 assert_eq "$(cat "$E8/prop_aisr")" "true" "uninstall.sh restores persist.vendor.sys.aisr=true"
 assert_no_file "$E8/data" "uninstall.sh removes DATA state after restore"
 assert_grep 'STOCK_STORE' "$E8/vendor_lib/libvendor_c2componentstore.so" "uninstall.sh unmounted patched store lib"
+
+# 9. Dynamic LTO suffix discovery, service.sh param passing, and multi-kernel ko/<uname -r>/dvfel.ko
+E9=$(make_env lto_multikernel)
+: > "$E9/sys_dvfel/lldv_hdr10"
+# Populate fake .ko WITH drm_pkt_sym & vsif_pkt_sym modinfo strings inside ko/<rel>/dvfel.ko
+REL_VER="5.15.196-android14-11-g3d26c188ef7e-ab14657224"
+mkdir -p "$E9/mod/ko/$REL_VER"
+printf 'ELF_KO\0parm=drm_pkt_sym:c\0parm=vsif_pkt_sym:c\0' > "$E9/mod/ko/$REL_VER/dvfel.ko"
+run_in_env "$E9" sh "$E9/mod/service.sh"
+assert_grep "insmod $E9/mod/ko/$REL_VER/dvfel\.ko open_driver_fixed=1 fel_composer_mode=1 drm_pkt_sym=hdmitx_set_drm_pkt\.17779c1af08c73f32d908178815cddfb vsif_pkt_sym=hdmitx_set_vsif_pkt\.17779c1af08c73f32d908178815cddfb" \
+  "$E9/calls.log" "service.sh uses ko/<uname -r>/dvfel.ko and passes dynamic hdmitx21 LTO syms"
+
+# Without parm=drm_pkt_sym in legacy .ko, service.sh omits new params for compatibility
+E10=$(make_env lto_legacy_ko)
+printf 'LEGACY_KO\n' > "$E10/mod/dvfel.ko"
+run_in_env "$E10" sh "$E10/mod/service.sh"
+if grep -q 'drm_pkt_sym=' "$E10/calls.log"; then
+  err "service.sh must not pass drm_pkt_sym to legacy dvfel.ko without that module_param"
+else
+  ok "service.sh omits drm_pkt_sym on legacy dvfel.ko while preserving compatibility"
+fi
+
+# Bare unsuffixed fallback + ambiguous rejection in discover_hdmitx21_lto_syms
+cat > "$E10/proc/kallsyms_bare" <<'EOF'
+ffffffc001900100 t hdmitx_set_drm_pkt	[aml_media]
+ffffffc001900200 t hdmitx_set_vsif_pkt	[aml_media]
+EOF
+BARE_RES=$(run_in_env "$E10" env MODDIR="$E10/mod" sh -c '. "$MODDIR/common/compat.sh"; discover_hdmitx21_lto_syms "$1" && echo "$HDMITX_DRM_SYM $HDMITX_VSIF_SYM"' sh "$E10/proc/kallsyms_bare")
+assert_eq "$BARE_RES" "hdmitx_set_drm_pkt hdmitx_set_vsif_pkt" "discover_hdmitx21_lto_syms falls back to bare symbols"
+
+cat > "$E10/proc/kallsyms_ambig" <<'EOF'
+ffffffc001900000 t hdmitx21_foo.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	[aml_media]
+ffffffc001900100 t hdmitx_set_drm_pkt.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	[aml_media]
+ffffffc001900200 t hdmitx_set_vsif_pkt.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	[aml_media]
+ffffffc001901000 t hdmitx21_foo.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb	[aml_media]
+ffffffc001901100 t hdmitx_set_drm_pkt.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb	[aml_media]
+ffffffc001901200 t hdmitx_set_vsif_pkt.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb	[aml_media]
+EOF
+if run_in_env "$E10" env MODDIR="$E10/mod" sh -c '. "$MODDIR/common/compat.sh"; discover_hdmitx21_lto_syms "$1"' sh "$E10/proc/kallsyms_ambig" 2>/dev/null; then
+  err "discover_hdmitx21_lto_syms must reject ambiguous multiple hdmitx21 hashes"
+else
+  ok "discover_hdmitx21_lto_syms rejects ambiguous multiple hdmitx21 pairs"
+fi
+
+# 10. magisk/build_module.sh multi-kernel DVFEL_KO_DIR packaging check
+MULTI_KO=$(mktemp -d "$TMP/multi_ko.XXXXXX")
+MULTI_ZIP="$TMP/multi_out.zip"
+mkdir -p "$MULTI_KO/5.15.196-android14-testA" "$MULTI_KO/5.15.200-android14-testB"
+printf 'KO_A\n' > "$MULTI_KO/5.15.196-android14-testA/dvfel.ko"
+printf 'KO_B\n' > "$MULTI_KO/5.15.200-android14-testB/dvfel.ko"
+if [ -f "$REPO/player/build/DvfelSettings.apk" ] && [ -f "$REPO/player/build/dvstock.dex" ]; then
+  DVFEL_KO_DIR="$MULTI_KO" DVFEL_OUT="$MULTI_ZIP" bash "$REPO/magisk/build_module.sh" >/dev/null
+  ZIP_LIST=$(python3 -I -c "import sys,zipfile; print('\n'.join(i.filename for i in zipfile.ZipFile(sys.argv[1]).infolist()))" "$MULTI_ZIP")
+  if printf '%s\n' "$ZIP_LIST" | grep -qx 'ko/5.15.196-android14-testA/dvfel.ko' &&
+     printf '%s\n' "$ZIP_LIST" | grep -qx 'ko/5.15.200-android14-testB/dvfel.ko'; then
+    ok "build_module.sh bundles multi-kernel ko/<uname -r>/dvfel.ko entries cleanly"
+  else
+    err "build_module.sh missing expected ko/<uname -r>/dvfel.ko entries"
+  fi
+fi
 
 printf 'TOTAL PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

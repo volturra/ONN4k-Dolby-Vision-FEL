@@ -126,14 +126,196 @@ session_off() {
   log "session off: link=$(link)"
 }
 
+dv_p7_active() { is_bind_mounted "$C2_VDEC_LIB"; }
+vc1_hw_active() { is_bind_mounted "$C2_STORE_LIB"; }
+pq_purist_active() {
+  local aisr seen=0
+  aisr=$(getprop "$AISR_PROP" 2>/dev/null || true)
+  if [ -n "$aisr" ]; then
+    seen=1
+    case "$aisr" in false|0) ;; *) return 1;; esac
+  fi
+  for pnode in aipq_en dnlp_en dnlp_en_2 dnlp_en_dsw; do
+    if [ -r "$P/$pnode" ]; then
+      seen=1
+      [ "$(cat "$P/$pnode" 2>/dev/null || true)" = "0" ] || return 1
+    fi
+  done
+  [ "$seen" = 1 ]
+}
+
+_write_sysfs_int() {
+  local path="$1" val="$2"
+  case "$val" in ""|*[!0-9]*) return 1;; esac
+  [ -e "$path" ] || return 0
+  printf '%s\n' "$val" > "$path" 2>/dev/null || return 1
+}
+
+apply_pq() {
+  load
+  if [ "$PQ_PURIST" = "1" ]; then
+    ensure_data_dir
+    [ -L "$PQ_SAVED_FILE" ] && rm -f "$PQ_SAVED_FILE"
+    if [ ! -f "$PQ_SAVED_FILE" ]; then
+      local s_aisr s_aipq s_dnlp s_dnlp2 s_dnlp_dsw
+      s_aisr=$(getprop "$AISR_PROP" 2>/dev/null || true)
+      s_aipq=$([ -r "$P/aipq_en" ] && cat "$P/aipq_en" 2>/dev/null || true)
+      s_dnlp=$([ -r "$P/dnlp_en" ] && cat "$P/dnlp_en" 2>/dev/null || true)
+      s_dnlp2=$([ -r "$P/dnlp_en_2" ] && cat "$P/dnlp_en_2" 2>/dev/null || true)
+      s_dnlp_dsw=$([ -r "$P/dnlp_en_dsw" ] && cat "$P/dnlp_en_dsw" 2>/dev/null || true)
+      atomic_write_text "$PQ_SAVED_FILE" "AISR=$s_aisr
+AIPQ_EN=$s_aipq
+DNLP_EN=$s_dnlp
+DNLP_EN_2=$s_dnlp2
+DNLP_EN_DSW=$s_dnlp_dsw"
+    fi
+    set_prop_val "$AISR_PROP" false >/dev/null 2>&1 || true
+    _write_sysfs_int "$P/aipq_en" 0 || true
+    _write_sysfs_int "$P/dnlp_en" 0 || true
+    _write_sysfs_int "$P/dnlp_en_2" 0 || true
+    _write_sysfs_int "$P/dnlp_en_dsw" 0 || true
+    log "pq: purist applied"
+  elif [ -e "$PQ_SAVED_FILE" ]; then
+    if [ -L "$PQ_SAVED_FILE" ]; then
+      rm -f "$PQ_SAVED_FILE"
+    else
+      read_pq_saved "$PQ_SAVED_FILE"
+      [ -n "$PQ_SAVED_AISR" ] && { set_prop_val "$AISR_PROP" "$PQ_SAVED_AISR" >/dev/null 2>&1 || true; }
+      [ -n "$PQ_SAVED_AIPQ" ] && { _write_sysfs_int "$P/aipq_en" "$PQ_SAVED_AIPQ" || true; }
+      [ -n "$PQ_SAVED_DNLP" ] && { _write_sysfs_int "$P/dnlp_en" "$PQ_SAVED_DNLP" || true; }
+      [ -n "$PQ_SAVED_DNLP2" ] && { _write_sysfs_int "$P/dnlp_en_2" "$PQ_SAVED_DNLP2" || true; }
+      [ -n "$PQ_SAVED_DNLP_DSW" ] && { _write_sysfs_int "$P/dnlp_en_dsw" "$PQ_SAVED_DNLP_DSW" || true; }
+      rm -f "$PQ_SAVED_FILE"
+      log "pq: stock restored"
+    fi
+  fi
+}
+
+_ensure_patched_dir() {
+  ensure_data_dir
+  if [ -L "$PATCHED_DIR" ] || { [ -e "$PATCHED_DIR" ] && [ ! -d "$PATCHED_DIR" ]; }; then
+    rm -rf "$PATCHED_DIR"
+  fi
+  mkdir -p "$PATCHED_DIR"
+  chmod 0755 "$PATCHED_DIR" 2>/dev/null || true
+}
+
+_restart_media_services() {
+  log "video: restarting media C2 HAL and mediaserver"
+  setprop ctl.restart android-hardware-media-c2-hal-1-2 2>/dev/null || true
+  setprop ctl.restart media 2>/dev/null || true
+}
+
+_sync_patched_lib() {
+  local enabled="$1" target="$2" check_cmd="$3" patch_cmd="$4" boot="$5"
+  local vp="$_VIDEO_PATCHER" name="${target##*/}" dst tmp rc=0 chk="" mounted=0
+  dst="$PATCHED_DIR/$name"
+  tmp="$PATCHED_DIR/.tmp.$name.$$"
+  is_bind_mounted "$target" && mounted=1
+
+  if [ "$enabled" != "1" ]; then
+    if [ "$mounted" = "1" ]; then
+      in_root_mntns umount "$target" 2>/dev/null || in_root_mntns umount -l "$target" 2>/dev/null || true
+      _VIDEO_CHANGED=1
+      log "video: unmounted $target"
+    fi
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+      rm -rf "$dst"
+    fi
+    return 0
+  fi
+
+  if [ "$mounted" = "1" ] && [ "$boot" != "1" ]; then
+    chk=$("$vp" "$check_cmd" "$target" 2>/dev/null || true)
+    if [ "$chk" = "patched" ]; then
+      return 0
+    fi
+    if [ "$chk" != "stock" ]; then
+      log "video: refusing to unmount active $target after $check_cmd check failed ($chk)"
+      return 1
+    fi
+  fi
+
+  if [ "$mounted" = "1" ]; then
+    in_root_mntns umount "$target" 2>/dev/null || in_root_mntns umount -l "$target" 2>/dev/null || return 1
+    _VIDEO_CHANGED=1
+  fi
+
+  [ -f "$target" ] || { log "video: missing stock $target"; return 1; }
+  _ensure_patched_dir || return 1
+  rm -rf "$tmp"
+  "$vp" "$patch_cmd" "$target" "$tmp" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 3 ]; then
+    rm -rf "$tmp" "$dst"
+    log "video: $target already patched in stock image"
+    return 0
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -rf "$tmp"
+    log "video: $patch_cmd failed for $target (rc=$rc)"
+    return 1
+  fi
+  chk=$("$vp" "$check_cmd" "$tmp" 2>/dev/null || true)
+  if [ "$chk" != "patched" ]; then
+    rm -rf "$tmp"
+    log "video: post-patch verification failed for $tmp ($chk)"
+    return 1
+  fi
+  chmod 0644 "$tmp" 2>/dev/null || { rm -rf "$tmp"; return 1; }
+  if [ "$_ONN_TEST_MODE" != "1" ]; then
+    chcon u:object_r:vendor_file:s0 "$tmp" 2>/dev/null || true
+  fi
+  if [ -L "$dst" ] || [ -d "$dst" ]; then
+    rm -rf "$dst"
+  fi
+  mv -f "$tmp" "$dst" || { rm -rf "$tmp"; return 1; }
+  if in_root_mntns mount -o bind "$dst" "$target" 2>/dev/null; then
+    in_root_mntns mount -o remount,bind,ro "$target" 2>/dev/null || true
+    _VIDEO_CHANGED=1
+    log "video: bind-mounted patched $target"
+    return 0
+  fi
+  log "video: bind-mount failed for $target"
+  return 1
+}
+
+apply_video() {
+  local boot=0 rc=0
+  [ "${1:-}" = "--boot" ] && boot=1
+  load
+  _VIDEO_PATCHER=$(cfg_val "$MODDIR/bin/video_patcher" "${VIDEO_PATCHER_BIN:-}")
+  if [ ! -x "$_VIDEO_PATCHER" ]; then
+    if [ "$DV_P7" = "1" ] || [ "$VC1_HW" = "1" ]; then
+      log "video: missing executable $_VIDEO_PATCHER"
+      return 1
+    fi
+    return 0
+  fi
+  _VIDEO_CHANGED=0
+  _sync_patched_lib "$DV_P7" "$C2_VDEC_LIB" "check-dvp7" "patch-dvp7" "$boot" || rc=1
+  _sync_patched_lib "$VC1_HW" "$C2_STORE_LIB" "check-vc1" "patch-vc1" "$boot" || rc=1
+  if [ "$_VIDEO_CHANGED" = "1" ] && [ "$boot" != "1" ]; then
+    if in_session; then
+      atomic_write_text "$DATA/video_restart_pending" "1"
+      log "video: deferring media restart until FEL session ends"
+    else
+      rm -f "$DATA/video_restart_pending"
+      _restart_media_services
+    fi
+  fi
+  return "$rc"
+}
+
 apply() {
   load
+  apply_pq
+  apply_video || true
   loaded || { log "apply: dvfel is not loaded"; return 1; }
   if asleep; then log "apply: display asleep, will apply on wake"; return 0; fi
   T=$(target)
   atomic_write_text "$DATA/desired" "$T"
   if in_session || [ "$T" = lldv ]; then session_on; else session_off; fi
-  log "apply: mode=$MODE desired=$T nits=$NITS meta=$META when=$WHEN"
+  log "apply: mode=$MODE desired=$T nits=$NITS meta=$META when=$WHEN dv_p7=$DV_P7 vc1_hw=$VC1_HW pq_purist=$PQ_PURIST"
 }
 
 status() {
@@ -145,6 +327,10 @@ status() {
   echo "panic_count=$(read_panic_count)"
   echo "locked_out=$(is_locked_out && echo 1 || echo 0)"
   echo "MODE=$MODE"; echo "NITS=$NITS"; echo "META=$META"; echo "BADGE=$BADGE"; echo "WHEN=$WHEN"
+  echo "DV_P7=$DV_P7"; echo "VC1_HW=$VC1_HW"; echo "PQ_PURIST=$PQ_PURIST"
+  echo "dv_p7_active=$(dv_p7_active && echo 1 || echo 0)"
+  echo "vc1_hw_active=$(vc1_hw_active && echo 1 || echo 0)"
+  echo "pq_purist_active=$(pq_purist_active && echo 1 || echo 0)"
   echo "desired=$(cat "$DATA/desired" 2>/dev/null)"
   echo "active=$(cat "$DATA/active" 2>/dev/null)"
   echo "asleep=$(asleep && echo 1 || echo 0)"
@@ -178,6 +364,7 @@ report() {
   echo "rawedid: $(tr -d ' \r\n' < "$H/rawedid" 2>/dev/null)"
   echo "stock: $(stockdv 2>/dev/null | tr '\n' ' ')"
   echo "android: hdr_conversion_mode=$(settings get global hdr_conversion_mode 2>/dev/null) user_disabled_hdr_formats=$(settings get global user_disabled_hdr_formats 2>/dev/null) hdr_preference=$(getprop persist.vendor.sys.hdr_preference)"
+  echo "video_pq: aisr=$(getprop "$AISR_PROP" 2>/dev/null) aipq=$(cat "$P/aipq_en" 2>/dev/null) dnlp=$(cat "$P/dnlp_en" 2>/dev/null) dnlp2=$(cat "$P/dnlp_en_2" 2>/dev/null) dnlp_dsw=$(cat "$P/dnlp_en_dsw" 2>/dev/null) dvp7_mnt=$(dv_p7_active && echo 1 || echo 0) vc1_mnt=$(vc1_hw_active && echo 1 || echo 0)"
   echo "log:"; tail -40 "$DATA/log.txt" 2>/dev/null
 }
 
@@ -202,11 +389,15 @@ set_keys() {
       BADGE=0|BADGE=1) BADGE=$v;;
       WHEN=content) WHEN=content;;
       WHEN=playback|WHEN=always) WHEN=always;;
+      DV_P7=0|DV_P7=1) DV_P7=$v;;
+      VC1_HW=0|VC1_HW=1) VC1_HW=$v;;
+      PQ_PURIST=0|PQ_PURIST=1) PQ_PURIST=$v;;
       *) echo "invalid $kv"; return 2;;
     esac
   done
   ensure_data_dir
-  if printf 'MODE=%s\nNITS=%s\nMETA=%s\nBADGE=%s\nWHEN=%s\n' "$MODE" "$NITS" "$META" "$BADGE" "$WHEN" > "$CONF.tmp.$$" &&
+  if printf 'MODE=%s\nNITS=%s\nMETA=%s\nBADGE=%s\nWHEN=%s\nDV_P7=%s\nVC1_HW=%s\nPQ_PURIST=%s\n' \
+       "$MODE" "$NITS" "$META" "$BADGE" "$WHEN" "$DV_P7" "$VC1_HW" "$PQ_PURIST" > "$CONF.tmp.$$" &&
      chmod 0600 "$CONF.tmp.$$" && mv -f "$CONF.tmp.$$" "$CONF"; then
     return 0
   fi
@@ -235,7 +426,7 @@ app_request() {
   req=$(grep -m1 '^REQ=[0-9]*$' "$APPDIR/request.conf" | cut -d= -f2)
   [ -n "$req" ] && [ "$req" != "$(cat "$DATA/last_req" 2>/dev/null)" ] || return 0
   atomic_write_text "$DATA/last_req" "$req"
-  args=$(grep -E '^(MODE|NITS|META|BADGE|WHEN)=[a-z0-9A-Z]+$' "$APPDIR/request.conf" | tr '\n' ' ')
+  args=$(grep -E '^(MODE|NITS|META|BADGE|WHEN|DV_P7|VC1_HW|PQ_PURIST)=[a-z0-9A-Z]+$' "$APPDIR/request.conf" | tr '\n' ' ')
   set -f
   # shellcheck disable=SC2086
   if set_keys $args; then set +f; apply; else set +f; log "app: rejected request"; fi
@@ -440,6 +631,10 @@ monitor() {
     # (engine_check above also runs during a FEL play: a player that switches the refresh rate
     # after its session started, Syncler, turns the engine off mid-play.)
     if [ $fel = 1 ] && [ $was_fel = 1 ]; then continue; fi
+    if [ $fel = 0 ] && [ -f "$DATA/video_restart_pending" ] && [ ! -L "$DATA/video_restart_pending" ]; then
+      rm -f "$DATA/video_restart_pending"
+      _restart_media_services
+    fi
     if [ -f "$APPDIR/request.conf" ] && [ ! -L "$APPDIR/request.conf" ] && [ "$APPDIR/request.conf" -nt "$mark" ]; then
       app_request; : > "$mark"; load; last_state=
     fi
@@ -456,7 +651,7 @@ monitor() {
     engine_check
     was_fel=$fel
     tick=$((tick + 1))
-    state="$mode|$fel|$act"
+    state="$mode|$fel|$act|$DV_P7$VC1_HW$PQ_PURIST"
     if [ "$state" != "$last_state" ] || [ $tick -ge 30 ]; then
       last_state=$state; tick=0
       app_status
@@ -465,9 +660,11 @@ monitor() {
 }
 
 case "${1:-}" in
-  get) load; printf 'MODE=%s\nNITS=%s\nMETA=%s\nBADGE=%s\nWHEN=%s\n' "$MODE" "$NITS" "$META" "$BADGE" "$WHEN";;
+  get) load; printf 'MODE=%s\nNITS=%s\nMETA=%s\nBADGE=%s\nWHEN=%s\nDV_P7=%s\nVC1_HW=%s\nPQ_PURIST=%s\n' "$MODE" "$NITS" "$META" "$BADGE" "$WHEN" "$DV_P7" "$VC1_HW" "$PQ_PURIST";;
   set) shift; set_keys "$@";;
   apply) apply;;
+  apply-video) shift; apply_video "${1:-}";;
+  apply-pq) apply_pq;;
   status) status;;
   report) if [ "${2:-}" = full ]; then fullreport; else report; fi;;
   stockdv) shift; stockdv "$@";;
@@ -476,5 +673,5 @@ case "${1:-}" in
   app-request) app_request;;
   app-action) app_action;;
   app-status) app_status "" "${2:-}";;
-  *) echo "usage: dvfelctl get | set KEY=VALUE... | apply | status | report [full] | stockdv [on|off] | monitor"; exit 2;;
+  *) echo "usage: dvfelctl get | set KEY=VALUE... | apply | apply-video [--boot] | apply-pq | status | report [full] | stockdv [on|off] | monitor"; exit 2;;
 esac

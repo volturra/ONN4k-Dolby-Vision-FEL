@@ -227,6 +227,18 @@ run_preflight() {
   else
     warn "could not read display capabilities"
   fi
+
+  if adb_root_shell "for f in $DEFAULT_VENDOR_LIB_DIR/$DEFAULT_C2_VDEC_SO $DEFAULT_VENDOR_LIB_DIR/$DEFAULT_C2_STORE_SO; do [ -f \"\$f\" ] || echo \"missing:\$f\"; done; aisr=\$(getprop $DEFAULT_AISR_PROP 2>/dev/null || true); aipq=\$(cat $DEFAULT_AML_PARAMS/aipq_en 2>/dev/null || true); dnlp2=\$(cat $DEFAULT_AML_PARAMS/dnlp_en_2 2>/dev/null || true); echo \"pq aisr=\$aisr aipq=\$aipq dnlp2=\$dnlp2\""; then
+    local missing_libs
+    missing_libs=$(printf '%s\n' "$ADB_OUT" | grep '^missing:' | tr '\n' ' ' || true)
+    if [ -z "$missing_libs" ]; then
+      pass "vendor video C2 libs and PQ sysfs present ($(printf '%s\n' "$ADB_OUT" | grep '^pq ' | head -n 1))"
+    else
+      fail "missing vendor video libs: $missing_libs"
+    fi
+  else
+    fail "failed checking vendor video libs / PQ sysfs"
+  fi
 }
 
 run_postflash() {
@@ -320,6 +332,40 @@ run_postflash() {
     fi
   else
     warn "$DEFAULT_APP_PKG not installed or overlay query failed"
+  fi
+
+  if adb_root_shell "
+    [ -x $MOD_PATH/post-fs-data.sh ] && echo pfs=1 || echo pfs=0
+    [ -x $MOD_PATH/bin/video_patcher ] && echo vp=1 || echo vp=0
+    if [ -x $MOD_PATH/bin/video_patcher ]; then
+      echo \"chk_dvp7=\$($MOD_PATH/bin/video_patcher check-dvp7 $DEFAULT_VENDOR_LIB_DIR/$DEFAULT_C2_VDEC_SO 2>/dev/null || echo err)\"
+      echo \"chk_vc1=\$($MOD_PATH/bin/video_patcher check-vc1 $DEFAULT_VENDOR_LIB_DIR/$DEFAULT_C2_STORE_SO 2>/dev/null || echo err)\"
+    fi
+    dumpsys media.player 2>/dev/null | awk '/Decoder \"c2\\.amlogic\\.dolby-vision\\.dvhe\\.decoder\"/{f=1; next} f && /128\\//{ok=1; exit 0} f && /Decoder /{exit 1} END{exit !ok}' && echo mc_dvp7=1 || echo mc_dvp7=0
+    dumpsys media.player 2>/dev/null | grep -q 'c2\.amlogic\.vc1\.decoder\"' && echo mc_vc1=1 || echo mc_vc1=0
+  "; then
+    if printf '%s\n' "$ADB_OUT" | grep -q '^pfs=1$' && printf '%s\n' "$ADB_OUT" | grep -q '^vp=1$'; then
+      local chk_dvp7 chk_vc1 mc_dvp7 mc_vc1
+      chk_dvp7=$(printf '%s\n' "$ADB_OUT" | sed -n 's/^chk_dvp7=//p' | head -n 1)
+      chk_vc1=$(printf '%s\n' "$ADB_OUT" | sed -n 's/^chk_vc1=//p' | head -n 1)
+      mc_dvp7=$(printf '%s\n' "$ADB_OUT" | sed -n 's/^mc_dvp7=//p' | head -n 1)
+      mc_vc1=$(printf '%s\n' "$ADB_OUT" | sed -n 's/^mc_vc1=//p' | head -n 1)
+      if { [ "$chk_dvp7" = "stock" ] || [ "$chk_dvp7" = "patched" ]; } && { [ "$chk_vc1" = "stock" ] || [ "$chk_vc1" = "patched" ]; }; then
+        pass "video_patcher operational (dvp7=$chk_dvp7 vc1=$chk_vc1 mc_dvp7=$mc_dvp7 mc_vc1=$mc_vc1)"
+      else
+        fail "video_patcher check failed (dvp7=${chk_dvp7:-unset} vc1=${chk_vc1:-unset})"
+      fi
+      if [ "$chk_dvp7" = "patched" ] && [ "$mc_dvp7" != "1" ]; then
+        fail "DV Profile 7 patched on disk but absent from dumpsys media.player"
+      fi
+      if [ "$chk_vc1" = "patched" ] && [ "$mc_vc1" != "1" ]; then
+        fail "HW VC-1 patched on disk but absent from dumpsys media.player"
+      fi
+    else
+      fail "missing executable post-fs-data.sh or bin/video_patcher ($ADB_OUT)"
+    fi
+  else
+    fail "failed verifying video_patcher / post-fs-data state"
   fi
 
   if adb_root_shell "dmesg 2>/dev/null | grep -iE 'dvfel.*(fail|refused|error|oops|bug|panic)|cfi.*fail' | tail -n 10 || true"; then

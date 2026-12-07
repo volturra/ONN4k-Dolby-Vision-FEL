@@ -48,6 +48,11 @@ fi
 if [[ "$cmd" == *"for p in"* ]]; then
   exit 0
 fi
+if [[ "$cmd" == *"for f in /vendor/lib"* ]]; then
+  [ "${MOCK_CASE:-ok}" = "missing_vlib" ] && echo "missing:/vendor/lib/libvendor_c2componentstore.so"
+  echo "pq aisr=true aipq=127 dnlp2=1"
+  exit 0
+fi
 if [[ "$cmd" == *"ls -1 /data/adb/modules"* ]]; then
   echo "onn_lossless_passthrough"
   echo "onn_dvfel"
@@ -91,6 +96,27 @@ if [[ "$cmd" == *"insmod.pending"* ]]; then
 fi
 if [[ "$cmd" == *"pm path org.dvfel.settings"* ]]; then
   echo "SYSTEM_ALERT_WINDOW: allow"
+  exit 0
+fi
+if [[ "$cmd" == *"bin/video_patcher"* && "$cmd" == *"post-fs-data.sh"* ]]; then
+  echo "pfs=1"
+  echo "vp=1"
+  if [ "${MOCK_CASE:-ok}" = "vc1_mismatch" ]; then
+    echo "chk_dvp7=stock"
+    echo "chk_vc1=patched"
+    echo "mc_dvp7=0"
+    echo "mc_vc1=0"
+  elif [ "${MOCK_CASE:-ok}" = "dvp7_mismatch" ]; then
+    echo "chk_dvp7=patched"
+    echo "chk_vc1=stock"
+    echo "mc_dvp7=0"
+    echo "mc_vc1=0"
+  else
+    echo "chk_dvp7=stock"
+    echo "chk_vc1=stock"
+    echo "mc_dvp7=0"
+    echo "mc_vc1=0"
+  fi
   exit 0
 fi
 if [[ "$cmd" == *"dmesg"* ]]; then
@@ -138,7 +164,7 @@ else
 fi
 
 # Test failure cases
-for mc in bad_dev missing_sym; do
+for mc in bad_dev missing_sym missing_vlib; do
   if ADB="$TMP/mock_adb" MOCK_CASE="$mc" "$SCRIPT" preflight >/dev/null 2>&1; then
     err "preflight should fail on MOCK_CASE=$mc"
   else
@@ -146,10 +172,26 @@ for mc in bad_dev missing_sym; do
   fi
 done
 
-if ADB="$TMP/mock_adb" MOCK_CASE=not_loaded "$SCRIPT" postflash >/dev/null 2>&1; then
-  err "postflash should fail when dvfel is not loaded"
+for mc in not_loaded vc1_mismatch dvp7_mismatch; do
+  if ADB="$TMP/mock_adb" MOCK_CASE="$mc" "$SCRIPT" postflash >/dev/null 2>&1; then
+    err "postflash should fail on MOCK_CASE=$mc"
+  else
+    ok "postflash fails cleanly on MOCK_CASE=$mc"
+  fi
+done
+
+# Regression check: verify dumpsys dvhe 128/ parser does not early-exit on header line
+DUMPSYS_SNIP='  Decoder "c2.amlogic.dolby-vision.dvhe.decoder" supports
+    profile/levels: [
+         16/  256 (??/??),
+         32/  256 (??/??),
+        128/  256 (??/??),
+        256/  256 (??/??) ]
+  Decoder "c2.amlogic.dolby-vision.dvhe.decoder.secure" supports'
+if printf '%s\n' "$DUMPSYS_SNIP" | awk '/Decoder "c2\.amlogic\.dolby-vision\.dvhe\.decoder"/{f=1; next} f && /128\//{ok=1; exit 0} f && /Decoder /{exit 1} END{exit !ok}'; then
+  ok "dumpsys dvhe 128/ awk parser matches profile 7 cleanly"
 else
-  ok "postflash fails cleanly when dvfel is not loaded"
+  err "dumpsys dvhe 128/ awk parser failed to match 128/"
 fi
 
 printf 'TOTAL PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

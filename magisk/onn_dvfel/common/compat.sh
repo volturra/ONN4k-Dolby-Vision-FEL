@@ -455,8 +455,8 @@ in_root_mntns() {
 		"$@"
 		return $?
 	fi
-	if command -v nsenter >/dev/null 2>&1; then
-		nsenter -t 1 -m -- "$@"
+	if [ -r "$PROC_ROOT/1/ns/mnt" ] && command -v nsenter >/dev/null 2>&1; then
+		nsenter --mount="$PROC_ROOT/1/ns/mnt" -- "$@"
 	else
 		"$@"
 	fi

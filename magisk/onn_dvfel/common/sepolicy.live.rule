@@ -1,0 +1,7 @@
+type dvfel_device dev_type
+typeattribute dvfel_device mlstrustedobject
+type dvfel_sysfs fs_type
+typeattribute dvfel_sysfs sysfs_type
+allow untrusted_app_all dvfel_device chr_file { getattr open read write ioctl }
+allow untrusted_app_all dvfel_sysfs file { getattr open read }
+allow untrusted_app_all sysfs dir { search getattr }

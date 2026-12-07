@@ -15,3 +15,5 @@
 /magisk/onn_dvfel/lldv_setup.sh
 /magisk/onn_dvfel/system/app/DvfelSettings/*.apk
 /magisk/onn_dvfel/dvstock.dex
+/dist/*.zip
+/dist/.stage/

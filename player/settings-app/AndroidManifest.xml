@@ -25,7 +25,7 @@
             </intent-filter>
         </activity>
 
-        <receiver android:name=".BadgeReceiver" android:exported="true">
+        <receiver android:name=".BadgeReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="org.dvfel.settings.BADGE" />
             </intent-filter>
